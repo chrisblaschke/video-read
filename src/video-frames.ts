@@ -144,8 +144,15 @@ export async function readFrames(path: string, meta: VideoMeta, opts: FrameOptio
 		(end - start) * fps > 32 + 1e-8 || !Number.isSafeInteger(maxEdge) || maxEdge < 1 || maxEdge > 1600)
 		throw new VideoError("Invalid video interval, frame budget or size");
 	validateCrop(opts.crop, meta);
-	const targets = Array.from({ length: Math.ceil((end - start) * fps - 1e-8) || 1 }, (_, i) => start + i / fps);
-	if (end - start <= 60) return (await decodeWindow(path, meta, targets, end, opts, signal, targets.length === 1)).map(jpeg);
+	const span = end - start;
+	const targets = Array.from({ length: Math.ceil(span * fps - 1e-8) || 1 }, (_, i) => start + i / fps);
+	if (span <= 60) {
+		if (span <= 12 || fps >= 1) return (await decodeWindow(path, meta, targets, end, opts, signal, targets.length === 1)).map(jpeg);
+		// Sparse seeks are strict. Preserve dense half-tick crossings before
+		// splitting into runs, keeping only the original start and end strict.
+		const clock = videoClock(meta), first = clock.boundary(start);
+		for (let i = 1; i < targets.length; i++) targets[i] = clock.seconds(Math.max(first, clock.boundary(targets[i], 0.5)));
+	}
 	return readSparseJpegs(path, meta, targets, end, { ...opts, maxBytes: 6 * 1024 * 1024 }, signal);
 }
 

@@ -103,6 +103,28 @@ test("dense select matches independent seeks byte for byte across VFR gaps, B-fr
   assert.deepEqual(jpeg, single);
 });
 
+for (const vfr of [false, true]) {
+  test(`sparse ${vfr ? "VFR Matroska" : "CFR MP4"} seeks preserve dense interior half-ticks and strict starts`, async t => {
+    const path = fixture(t, vfr ? "phase.mkv" : "phase.mp4");
+    ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=96x64:r=8:d=22",
+      ...(vfr ? ["-vf", "select='not(eq(mod(n,7),3))'", "-output_ts_offset", "5"] : []),
+      "-fps_mode", "passthrough", "-c:v", "mpeg4", "-g", "8", path]);
+    const meta = await probeVideo(path);
+    // Start 0.3 source ticks after a frame. Only the first target must skip it.
+    const [num, den] = meta.timeBase.split("/").map(Number);
+    const start = 1 + 0.3 * num / den;
+    for (const [span, fps] of [[15, 0.8], [20, 0.5]]) {
+      const opts = { ...window, start, end: start + span, fps };
+      const dense = await readFrames(path, meta, { ...opts, fps: 2 * fps });
+      const sparse = await readFrames(path, meta, opts);
+      assert.equal(sparse.length, span * fps);
+      assert.equal(sparse[0].timestamp, 1.125);
+      assert.equal(sparse[2].timestamp, 1 + 2 / fps);
+      assert.deepEqual(sparse, dense.filter((_, i) => i % 2 === 0));
+    }
+  });
+}
+
 test("sparse workers share one cumulative byte budget", async t => {
   const path = fixture(t);
   ffmpeg(["-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", "640x640", "-framerate", "1/8", "-i", "pipe:0",

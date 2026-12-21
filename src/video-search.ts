@@ -123,7 +123,17 @@ function run(bin: string, args: string[], task: string, signal?: AbortSignal, ti
 			env: { ...process.env, ...env, HF_HUB_OFFLINE: "1", OMP_THREAD_LIMIT: String(threads) } }, (err, stdout, stderr) => {
 			// Never surface argv, decoder diagnostics, or media bytes to tool history.
 			if (signal?.aborted) return fail(signal.reason);
-			if (err) return fail(new VideoError(`${task} ${err.killed ? "timed out or exceeded output limit" : "failed"}`));
+			if (err) {
+				if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return fail(new VideoError(`${task} exceeded output limit`));
+				if (err.killed || err.code === "ETIMEDOUT") return fail(new VideoError(`${task} timed out`));
+				if (task === "CUDA preflight" || task === "CUDA ASR") {
+					if (err.code === "ENOENT" || err.code === "EACCES") return fail(new VideoError("Python not found; check VIDEO_READ_FASTER_WHISPER_PYTHON"));
+					if (/No module named ['"]faster_whisper['"]/.test(stderr))
+						return fail(new VideoError("Python module faster_whisper not found; set VIDEO_READ_FASTER_WHISPER_PYTHON to the interpreter with faster-whisper installed"));
+					if (/libcudnn|cuDNN.*(?:missing|not found|cannot open)/i.test(stderr)) return fail(new VideoError("Cannot load cuDNN 9 for faster-whisper CUDA"));
+				}
+				return fail(new VideoError(`${task} failed`));
+			}
 			ok(diagnostics ? stdout + "\n" + stderr : stdout);
 		});
 		proc.stdin?.on("error", () => {}).end(input);
@@ -290,11 +300,14 @@ async function detectLanguage(cli: string, turbo: string, wav: string, seconds: 
 	return match && Number(match[2]) >= 0.75 ? match[1].toLowerCase() : "auto";
 }
 
+const englishOnly = /\.en(?:-[^.]+)?\.bin$/i;
+const autoLanguage = (model: string) => process.platform === "linux" && !englishOnly.test(model);
+
 async function whisper(cli: string, fallback: string, turbo: string | undefined, wav: string, signal?: AbortSignal) {
 	// The decoder always writes mono 16 kHz s16. Use size only to choose
 	// whole-second seams; the last worker reads through EOF.
 	const seconds = Math.floor(statSync(wav).size / 32_000);
-	const language = turbo ? await detectLanguage(cli, turbo, wav, seconds, signal) : "en";
+	const language = turbo ? await detectLanguage(cli, turbo, wav, seconds, signal) : autoLanguage(fallback) ? "auto" : "en";
 	if (language === null) return [];
 	const model = turbo && language !== "en" ? turbo : fallback;
 	// Keep Metal enabled. M4 Max: three turbo-q5 workers edged out two;
@@ -330,7 +343,7 @@ interface Engine {
 }
 const filesIn = (cwd: string, pattern: string) => existsSync(cwd) ? globSync(pattern, { cwd }).map(file => join(cwd, file)).filter(existsSync) : [];
 function engines() {
-	const out: Engine[] = [];
+	const choices: Engine[] = [], missing: string[] = [];
 	const home = homedir();
 	if (process.platform === "linux") {
 		const python = process.env.VIDEO_READ_FASTER_WHISPER_PYTHON ||
@@ -347,11 +360,12 @@ function engines() {
 		if (python && model && existsSync(join(model, "model.bin"))) {
 			const libs = filesIn(join(dirname(python), "../lib"), "python*/site-packages/nvidia/*/lib");
 			const env = libs.length ? { LD_LIBRARY_PATH: [...libs, process.env.LD_LIBRARY_PATH].filter(Boolean).join(delimiter) } : {};
-			const check = "from faster_whisper import WhisperModel, BatchedInferencePipeline; import ctypes; ctypes.CDLL('libcudnn.so.9')";
-			out.push({ backend: "faster-whisper-cuda", models: [join(model, "model.bin")],
+			const check = "from faster_whisper import WhisperModel, BatchedInferencePipeline\nimport ctypes\nctypes.CDLL('libcudnn.so.9')";
+			choices.push({ backend: "faster-whisper-cuda", models: [join(model, "model.bin")],
 				preflight: signal => run(python, ["-I", "-c", check], "CUDA preflight", signal, 30_000, { env }),
 				transcribe: async (wav, signal) => JSON.parse(await run(python, ["-I", "-c", fasterWhisper, wav, model], "CUDA ASR", signal, 600_000, { env })) });
-		}
+		} else if (python) missing.push("Local faster-whisper model not found. Set VIDEO_READ_FASTER_WHISPER_MODEL to a directory containing model.bin.");
+		else if (model) missing.push("Python not found. Set VIDEO_READ_FASTER_WHISPER_PYTHON.");
 	}
 	const cli = process.env.WHISPER_CLI || executable("whisper-cli");
 	if (cli) {
@@ -367,12 +381,13 @@ function engines() {
 				dirs.flatMap(cwd => filesIn(cwd, "ggml-large-v3-turbo*.bin"))[0];
 		}
 		const fallback = pinned || find("base.en") || turbo || find("large-v3-turbo-q5_0", "large-v3-turbo", "base", "small.en");
-		if (fallback && existsSync(fallback)) out.push({ backend: "whisper-cli",
-			note: process.platform === "linux" && /\.en(?:-[^.]+)?\.bin$/i.test(fallback) ? "English-only backend" : undefined,
+		if (fallback && existsSync(fallback)) choices.push({ backend: "whisper-cli",
+			note: process.platform === "linux" && englishOnly.test(fallback) ? "English-only backend" : undefined,
 			models: turbo && turbo !== fallback ? [fallback, turbo] : [fallback],
 			transcribe: (wav, signal) => whisper(cli, fallback, turbo, wav, signal) });
+		else missing.push("Local whisper-cli model not found. Set VIDEO_READ_WHISPER_MODEL to a local GGML model.");
 	}
-	return out;
+	return { choices, missing };
 }
 
 // Keep utterances that also contain a sound cue, but not standalone cues.
@@ -387,14 +402,16 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 	const { start = 0, end, signal, stream = 0, limit = 8 } = opts;
 	if (!Number.isSafeInteger(stream) || stream < 0 || stream > 0x7fffffff) throw new VideoError("Invalid audio stream");
 	const slice = start > 0 || end !== undefined;
-	const choices = engines().map(engine => {
+	const { choices, missing } = engines();
+	const indexes = choices.map(engine => {
 		// Key both candidate models so warm reads need no language probe.
 		const version = ["speech-v4-vad", stream, engine.backend, ...engine.models.map(path => {
 			const { size, mtimeMs } = statSync(path);
 			return [path, size, mtimeMs];
 		})];
-		const full = cachePath({ ...opts, start: 0, end: undefined }, version);
-		return { ...engine, full, version };
+		// Don't reuse multilingual CLI transcripts previously forced to English.
+		if (engine.backend === "whisper-cli" && autoLanguage(engine.models[0])) version.push("auto");
+		return { ...engine, path: cachePath(opts, version), version };
 	});
 	function result({ backend, note }: Engine, segments: Segment[], warm: boolean) {
 		const totalSegments = segments.length;
@@ -402,24 +419,33 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 		const digest = totalSegments && opts.query.trim() === "*" ? speechDigest(segments, start) : undefined;
 		return { hits: totalSegments ? speechHits(segments, opts.query, limit) : [], digest, backend, note, cached: warm, totalSegments };
 	}
-	for (const engine of choices) {
-		const rows = cached(engine.full, validSegment);
-		if (!rows) continue;
-		if (!slice) return result(engine, rows, true);
-		const stop = end ?? Infinity;
-		const selected = rows.filter(s => s.start < stop && s.end > start)
-			.map(s => ({ ...s, start: Math.max(start, s.start), end: Math.min(stop, s.end) }));
-		return result(engine, selected, true);
-	}
-	const indexes = choices.map(e => ({ ...e, path: slice ? cachePath(opts, e.version) : e.full }));
-	if (slice) for (const engine of indexes) {
+	// An exact index, even an empty one, takes precedence over any full transcript.
+	for (const engine of indexes) {
 		const rows = cached(engine.path, validSegment);
 		if (rows) return result(engine, rows, true);
+	}
+	let fallback: { engine: Engine; segments: Segment[] } | undefined;
+	if (slice) for (const engine of indexes) {
+		const full = cachePath({ ...opts, start: 0, end: undefined }, engine.version);
+		const rows = cached(full, validSegment);
+		if (!rows) continue;
+		const stop = end ?? Infinity;
+		const selected = rows.filter(s => s.start < stop && s.end > start);
+		const whole = (s: Segment) => s.start >= start && s.end <= stop;
+		if (selected.every(whole)) return result(engine, selected, true);
+		// No word offsets: transcribe the slice. If that fails, keep the true
+		// bounds of overlapping context only when we also have whole segments.
+		if (!fallback && selected.some(whole)) fallback = { engine, segments: selected };
+	}
+	const failures: string[] = [];
+	function failed(err: unknown) {
+		signal?.throwIfAborted();
+		failures.push(err instanceof VideoError ? err.message : "Local ASR failed");
 	}
 	// Check cold CUDA dependencies before writing up to 1 GiB of PCM. Keep CLI fallback.
 	if (indexes[0]?.preflight) {
 		try { await indexes[0].preflight(signal); }
-		catch { signal?.throwIfAborted(); indexes.shift(); }
+		catch (err) { failed(err); indexes.shift(); }
 	}
 	if (indexes.length) {
 		const dir = mkdtempSync(join(directory(), "asr-"));
@@ -438,16 +464,21 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 				try {
 					segments = (await engine.transcribe(wav, signal)).map(s => ({ start: start + Math.max(0, s.start),
 						end: Math.min(end ?? Infinity, start + s.end), text: s.text.trim() })).filter(s => validSegment(s) && intelligible(s.text));
-				} catch { signal?.throwIfAborted(); continue; }
+				} catch (err) { failed(err); continue; }
 				signal?.throwIfAborted();
 				save(engine.path, segments);
 				return result(engine, segments, false);
 			}
 		} finally { rmSync(dir, { recursive: true, force: true }); }
 	}
+	if (fallback) {
+		const { engine, segments } = fallback;
+		const note = [engine.note, ...failures, "Full transcript segments may include words outside the requested window."].filter(Boolean).join("; ");
+		return result({ ...engine, note }, segments, true);
+	}
 	return { hits: [], totalSegments: 0, backend: "unavailable", cached: false,
-		unavailable: choices.length ? "Local ASR failed. Check the installed model and GPU runtime." :
-			"Install whisper-cli and set VIDEO_READ_WHISPER_MODEL to a local ggml model, or configure faster-whisper CUDA." };
+		unavailable: failures.join("; ") || missing.join(" ") ||
+			"Install whisper-cli and set VIDEO_READ_WHISPER_MODEL to a local GGML model, or configure faster-whisper CUDA." };
 }
 
 const visionSource = `

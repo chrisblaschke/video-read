@@ -225,6 +225,24 @@ test("CUDA checks imports and cuDNN before WAV decode, with venv libraries only 
 	assert.equal(process.env.LD_LIBRARY_PATH, original);
 });
 
+test("Linux ASR distinguishes missing models, Python modules and cuDNN without echoing stderr", { skip: process.platform !== "linux" }, async t => {
+	const { file, dir, media, mock } = sandbox(t);
+	media();
+	const options = { file, query: "example" };
+	assert.match((await searchVideoSpeech(options)).unavailable!, /VIDEO_READ_FASTER_WHISPER_MODEL/);
+	process.env.VIDEO_READ_FASTER_WHISPER_MODEL = dir;
+	for (const [message, expected] of [
+		["ModuleNotFoundError: No module named 'faster_whisper'", /faster_whisper.*VIDEO_READ_FASTER_WHISPER_PYTHON/],
+		["OSError: libcudnn.so.9: cannot open shared object file", /cuDNN 9/],
+	] as const) {
+		mock("python3", `console.error(process.env.HOME, "secret", ${JSON.stringify(message)}); process.exit(1);`);
+		const result = await searchVideoSpeech(options);
+		assert.match(result.unavailable!, expected);
+		assert.ok(!result.unavailable!.includes(dir));
+		assert.doesNotMatch(result.unavailable!, /secret/);
+	}
+});
+
 test("CUDA transcribes with venv libraries and falls back to whisper-cli on runtime failure", { skip: process.platform !== "linux" }, async t => {
 	const { file, mock, dir, media } = sandbox(t);
 	media();
@@ -291,6 +309,19 @@ test("explicit CLI and model overrides take precedence over local discovery", as
 	assert.equal(fallback.hits.length, 1);
 });
 
+test("Linux whisper-cli auto-detects language except with English-only models", { skip: process.platform !== "linux" }, async t => {
+	const { file, dir, media, mock } = sandbox(t);
+	media();
+	for (const [model, language] of [["base", "auto"], ["large-v3-turbo-q5_0", "auto"], ["base.en", "en"], ["small.en-q5_1", "en"]]) {
+		process.env.VIDEO_READ_WHISPER_MODEL = join(dir, "ggml-" + model + ".bin");
+		writeFileSync(process.env.VIDEO_READ_WHISPER_MODEL, "test");
+		mock("whisper-cli", asr + `if (value("-l") !== "${language}") process.exit(1);`);
+		const result = await searchVideoSpeech({ file, query: "fox" });
+		assert.equal(result.backend, "whisper-cli", model);
+		assert.equal(result.note, language === "en" ? "English-only backend" : undefined);
+	}
+});
+
 test("ASR receives only mono PCM, joins adjacent segments and keeps absolute file time", async t => {
 	const { file, cache, media, mock } = sandbox(t);
 	media();
@@ -320,7 +351,36 @@ test("ASR receives only mono PCM, joins adjacent segments and keeps absolute fil
 	}
 });
 
-test("cold slices transcribe only the requested PCM, warm slices filter a complete index", async t => {
+test("speech slices re-transcribe cut segments and prefer exact indexes, even empty ones", async t => {
+	const { file, media, mock } = sandbox(t);
+	media();
+	mock("whisper-cli", asr);
+	const query = "silence";
+	assert.equal((await searchVideoSpeech({ file, query })).hits[0].snippet, "over the silence");
+	const whole = await searchVideoSpeech({ file, query, start: 1, end: 1.8 });
+	assert.equal(whole.cached, true);
+	assert.equal(whole.hits.length, 1);
+	assert.equal(whole.note, undefined);
+	const narrow = { file, query, start: 1, end: 1.1 };
+	mock("whisper-cli", `
+	const wav = fs.readFileSync(process.argv.at(-1));
+	if (wav.readUInt32LE(wav.indexOf("data") + 4) !== 3200) process.exit(1);
+	fs.writeFileSync(process.argv.at(-1)+".json", '{"transcription":[]}');`);
+	const empty = await searchVideoSpeech(narrow);
+	assert.equal(empty.cached, false);
+	assert.equal(empty.backend, "whisper-cli");
+	assert.deepEqual(empty.hits, []);
+	mock("whisper-cli", asr);
+	const tail = { file, start: 1.5, end: 1.8, query: "brown" };
+	const fresh = await searchVideoSpeech(tail);
+	assert.equal(fresh.cached, false);
+	assert.equal(fresh.hits[0].start, 1.5);
+	mock("whisper-cli", "process.exit(1)");
+	assert.deepEqual(await searchVideoSpeech(narrow), { ...empty, cached: true });
+	assert.deepEqual(await searchVideoSpeech(tail), { ...fresh, cached: true });
+});
+
+test("offline speech fallback warns about mixed coverage and keeps original segment bounds", async t => {
 	const { file, media, mock, cache } = sandbox(t);
 	media();
 	mock("whisper-cli", asr + `
@@ -336,7 +396,11 @@ test("cold slices transcribe only the requested PCM, warm slices filter a comple
 	const warm = await searchVideoSpeech({ ...range, query: "silence" });
 	assert.equal(warm.cached, true);
 	assert.equal(warm.totalSegments, 2);
-	assert.deepEqual([warm.hits[0].start, warm.hits[0].end], [1, 1.2]);
+	assert.deepEqual([warm.hits[0].start, warm.hits[0].end], [1, 1.8]);
+	assert.match(warm.note!, /outside the requested window/);
+	const partial = await searchVideoSpeech({ file, start: 1.1, end: 1.2, query: "silence" });
+	assert.equal(partial.backend, "unavailable");
+	assert.deepEqual(partial.hits, []);
 	const digest = (await searchVideoSpeech({ ...range, query: "*" })).digest!;
 	assert.match(digest, /\[0.5s\] fox jumps over the silence/);
 	assert.doesNotMatch(digest, /brown|final words/);

@@ -27,6 +27,27 @@ function pcm({ ogg }: { ogg: string }) {
 
 const read = (path: string, offset: number, seconds: number, stream = 0) => decodeAudio({ path, offset, seconds, stream });
 
+test("outgoing Ogg FLAC strips container and audio tags and chapters", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "media-tags-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "tagged.mkv");
+  const metadata = ";FFMETADATA1\ntitle=DECOYtitle\ncomment=DECOYcomment\n" +
+    "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=500\ntitle=DECOYchapter\n";
+  ffmpeg(["-f", "lavfi", "-i", "sine=r=16000:d=1", "-f", "ffmetadata", "-i", "pipe:0",
+    "-map_metadata", "1", "-map_chapters", "1", "-metadata:s:a", "title=DECOYtrack", "-c:a", "flac", path], Buffer.from(metadata));
+  const probe = (file: string, input?: Buffer) => JSON.parse(execFileSync("ffprobe", ["-v", "error",
+    "-show_entries", "stream=codec_name:stream_tags:format_tags:chapter=id:chapter_tags", "-of", "json", file], { input, encoding: "utf8" }));
+  const source = probe(path);
+  assert.deepEqual(Object.values(source.format.tags).filter(v => String(v).startsWith("DECOY")).sort(), ["DECOYcomment", "DECOYtitle"]);
+  assert.equal(source.streams[0].tags.title, "DECOYtrack");
+  assert.equal(source.chapters[0].tags.title, "DECOYchapter");
+  const ogg = Buffer.from((await read(path, 0, 1)).ogg, "base64");
+  const output = probe("pipe:0", ogg);
+  assert.equal(output.streams[0].codec_name, "flac");
+  assert.deepEqual(output.chapters, []);
+  assert.ok(!ogg.includes("DECOY"));
+});
+
 test("sub-microsecond seeks decode at zero without passing exponents to FFmpeg", async t => {
   const path = fixture(t, "tiny.wav", "-f", "lavfi", "-i", "sine=sample_rate=16000:duration=1");
   const tiny = await read(path, 1e-7, 0.25);

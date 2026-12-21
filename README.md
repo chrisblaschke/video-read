@@ -14,7 +14,7 @@ The first call samples the match. The second returns the picture and sound from 
 
 ## Pure-media guarantee
 
-**Only decoded video frames and audio supply evidence.** `video_read` never uses sidecar subtitles, embedded subtitle tracks, container tags, titles, chapters, filenames or external text to answer questions. Burned-in captions count as pixels. FFprobe supplies technical data such as dimensions, timing and packet sizes for navigation, not descriptions of the content.
+**Only decoded video frames and audio supply evidence.** `video_read` never uses sidecar subtitles, embedded subtitle tracks, container tags, titles, chapters, filenames or external text to answer questions. Burned-in captions count as pixels. The standalone package strips source tags and chapters from outgoing Ogg audio. FFprobe supplies technical data such as dimensions, timing and packet sizes for navigation, not descriptions of the content.
 
 Decoding, OCR and transcription run locally. **Pi sends selected media and text to the model provider.** Tool arguments may include paths, and search stores text indexes on disk. For local-only use, call the library. See [Security and data handling](SECURITY.md).
 
@@ -70,7 +70,7 @@ Authorize each path before reading. Recompute the identity before each call. Pas
 | --- | --- |
 | `FFMPEG`, `FFPROBE`, `WHISPER_CLI` | Executable paths, without arguments. Otherwise uses `PATH`. |
 | `VIDEO_READ_WHISPER_MODEL` or `WHISPER_MODEL` | Local `ggml-*.bin` for `whisper-cli`. The first variable wins. |
-| `VIDEO_READ_FASTER_WHISPER_PYTHON` | Linux Python interpreter with `faster-whisper` installed. |
+| `VIDEO_READ_FASTER_WHISPER_PYTHON` | On Linux, set this to the interpreter with `faster-whisper` installed if the default Python lacks it. |
 | `VIDEO_READ_FASTER_WHISPER_MODEL` | Local CTranslate2 model directory containing `model.bin`. |
 | `HF_HUB_CACHE` or `HF_HOME` | Optional Hugging Face snapshot cache for Linux model discovery (`~/.cache/huggingface/hub` and `~/.cache/faster-whisper` by default). |
 
@@ -85,48 +85,60 @@ Without a pin, `whisper-cli` model discovery checks `~/.cache/whisper`, `~/.loca
 | `audio` | Mono 16 kHz audio from a zero-based `stream` | Check speech or sounds over up to 300 seconds. |
 | `storyboard` | 48 moments by default on balanced 4×4 sheets | Survey a long video. Set `samples` from 4 to 128. |
 | `search` | Ranked timestamps and snippets | Use `kind: "text"` for OCR or `kind: "speech"` for ASR. Supply `query`; `"*"` gives a speech outline. |
-| `events` | Acoustic onsets with millisecond precision, silence and packet-size peaks or troughs | Locate impacts or likely motion changes. Use `eventKind: "audio"` to request sound timing on spans over 10 minutes. |
+| `events` | Up to 32 acoustic onsets in 1 ms bins, silence and packet-size peaks or troughs | Locate impacts or likely motion changes. Use `eventKind: "audio"` to request sound timing on spans over 10 minutes. |
 
-The first read includes duration, dimensions, frame rate and audio track count. Use `windows` to batch up to eight intervals. The batch shares 36 frames, 240 seconds of audio and 6 MiB. Check the receipt for actual frame times and gaps. Samples do not establish continuous coverage.
+The first read includes duration, dimensions, frame rate and audio track count. Use `windows` to batch up to eight intervals. The limits are 32 frames per window and 36 per batch. Frames requested with `maxEdge` above 640 px also count toward limits of 12 per window and 18 per batch. Multiple windows share 240 seconds of audio and 6 MiB. Check the receipt for actual frame times and gaps. Samples do not establish continuous coverage.
 
 - **Storyboards:** For spans over 15 minutes with at least 48 samples, hybrid selection keeps about 80% of the grid uniform and uses packet-size peaks and troughs for extra moments. Shorter spans and missing packet data use a uniform grid. Packet sizes are motion proxies, not proof of an event.
-- **Search:** Apple Vision warms up with one frame before splitting work across up to four shards. Linux uses Tesseract. macOS speech search uses `whisper-cli`. Linux discovers CUDA and cuDNN libraries in the Python environment, tries `faster-whisper`, then falls back to `whisper-cli` if configured. Verify hits against frames or audio. A miss does not prove absence.
+- **Events:** The detector suppresses weaker peaks within 200 ms of a stronger one. Millisecond bins do not guarantee millisecond accuracy.
+- **Search:** Apple Vision warms up with one frame before splitting work across up to four shards. Linux uses Tesseract. macOS speech search uses `whisper-cli`. Linux discovers CUDA and cuDNN libraries in the Python environment, tries `faster-whisper`, then falls back to `whisper-cli` if configured. Speech search re-transcribes a range if it cuts through a cached segment. If transcription fails, a warning marks any overlapping context returned with its original times. Verify hits against frames or audio. A miss does not prove absence.
 - **Pi requests:** The extension runs sequentially. It stores text receipts in tool history and attaches media to matching provider call IDs. Within a user request it replays byte-identical serialized outputs across retries and later tool calls so the prompt prefix remains eligible for cache hits. The 26 MiB retention limit evicts oldest outputs first. A new request, final turn, abort, model switch or session change clears the retained media.
 
 ## Verified benchmarks
 
-These are v4 evaluation results versus v3, not measurements from installing this package. Cost is API-equivalent, not a subscription bill. Deltas and confidence intervals (CIs) compare v4 with v3. The held-out accuracy interval includes zero.
+The question-answering runs used GPT-6.3 Astra High. Costs are API-equivalent token estimates, not subscription charges.
 
-### Held-out interleaved A/B
+### Same-input comparison: `owned-av-18`
 
-84 questions on 30 unseen videos, GPT-6.3 Astra High. Zero aborts.
+On the same 18 short MP4s and prompts, standalone **v4.0.0 answered 18/18 correctly** versus **4/18** for 12 uniformly spaced frames plus a full Whisper transcript. The difference was **+77.8 percentage points** (95% paired bootstrap CI by clip: [+55.6, +94.4] pp). No answer repeated a planted subtitle or metadata decoy (0/9 in each setup).
 
-| Measure | Result | Change | 95% CI for change |
+The baseline solved all four speech questions but missed the brief flashes, small UI text and acoustic strikes. Each category used one synthetic template, with one run per clip and setup. These results don't estimate performance on real footage. Pi v3 also scored 18/18. Mean tool time fell from 1.77 s to **0.53 s** with v4.0.0, but these short clips cost **$0.0036 more per question** than v3.
+
+### Historical Pi evaluations
+
+These runs compared v3 and v4 before standalone packaging on samples from [Video-MME-v2](https://github.com/MME-Benchmarks/Video-MME-v2) and [LVBench](https://lvbench.github.io/). They are not full benchmark scores. Unlike the standalone package, the Pi audio encoder could retain source titles and comments.
+
+**Interleaved validation.** All 84 questions on 30 videos had already been used during v3 development. The retained v3 run hit the call limit once. An earlier LVBench run stopped on a v4 budget error and was restarted. The confidence interval for the accuracy change includes zero.
+
+| Measure | v3 → v4 | Change | 95% CI for change |
 | --- | ---: | ---: | ---: |
-| Accuracy | **90.5% (76/84)** | +3.6 pp | [−1.25, +8.75] pp |
+| Accuracy | 73/84 → **76/84 (90.5%)** | +3.6 pp | [−1.25, +8.75] pp |
 | API-equivalent cost per question | $0.111 → $0.084 | **−23.9%** | [−$0.038, −$0.017] |
 | Tool time per question | 6.21 → 4.74 s | **−23.7%** | [−3.04, −0.21] s |
-| Video-MME-v2 group score | 85.4 | +7.8 points | |
+| Video-MME-v2 group score | 77.60 → 85.42 | +7.8 points | |
 
-### One-shot sealed blind evaluation
+**Sealed blind evaluation.** Correct answers fell from **148 to 145 of 172**. Cost fell **26.8%**, from $19.69 to $14.41. Mean wall time rose from **21.87 to 24.13 s per question**: local tool time fell from 7.03 to 5.37 s, but model time rose from 12.42 to 16.32 s. Only aggregate summaries remain for the sealed v4 runs, so individual answers can't be regraded.
 
-172 questions. API-equivalent cost fell **26.8%**, from $19.69 to $14.41.
-
-| Dataset | Accuracy | Comparison or caveat |
+| Sample | Correct, v3 → v4 | Comparison or caveat |
 | --- | ---: | --- |
-| Video-MME-v2 | 83.3% (80/96) | Group score 72.1, +4.1 points |
-| LVBench | 85.0% (51/60) | −5.0 pp, CI [−11.7, +1.7] pp |
-| Frozen MME | 87.5% (14/16) | Both misses hit the harness's eight-call cap. |
+| Video-MME-v2 | 78 → 80/96 | Group score 67.97 → 72.05 |
+| LVBench | 54 → 51/60 | −5.0 pp, 95% CI [−11.7, +1.7] pp |
+| Frozen MME | 16 → 14/16 | Four Video-MME-v2 groups selected by length. Both v4 misses hit the harness's eight-call cap. |
 
-Across all 256 unseen questions (84 validation + 172 blind), v4 matched v3 exactly at **86.3% (221/256)** for about **25% lower cost**.
+Both versions totaled 221/256 across validation and blind runs. The protocols and v4 builds differed, so the pooled tie does not establish equivalent accuracy.
 
-### Timing, footprint and local processing
+**AI-generated tennis rally.** Pi v4 identified 6/6 impacts (3 racket hits, 3 bounces) for $0.069. Mean absolute error (MAE) against OpenAI's published markers was **2.67 ms** (median absolute error 2 ms, maximum 5 ms). This synthetic clip also served in development. The markers are not physical ground truth.
 
-- **Live tennis rallies:** 6/6 strikes classified, 2.7 ms MAD (median 2 ms, maximum 5 ms), $0.069. This small sample does not establish timing accuracy for other recordings.
-- **Tool definition:** 2,057 → 1,120 `o200k_base` tokens (−45.6%). Schema JSON: 6,697 → 3,001 bytes (−55.2%). Video script lines of code: −9.8%. No patch-clamping heuristics. These figures refer to the evaluated schema, before standalone packaging.
-- **macOS:** Warm Vision OCR ran 2.0–2.16× faster (4.23 → 1.96 s and 3.54 → 1.77 s).
-- **Linux:** CUDA `faster-whisper` had 3.7× lower word error rate (9.76% → 2.65%) and 11× tighter median localization (7.29 → 0.66 s). Tesseract ran 1.75× faster.
-- **FFmpeg:** Dense-span extraction ran 3.3–6.2× faster. Local performance depends on hardware and media.
+### Tool footprint
+
+Standalone v4.0.0 `video_read` parameters occupy **1,692 bytes / 425 `o200k_base` tokens**. The full Codex function (`strict: null`) occupies **2,741 bytes / 662 tokens**. The Pi v3 → v4 comparison combined `video_read` and `listen`: 2,057 → 1,120 tokens for the tool definitions and 6,697 → 3,001 bytes for parameter JSON.
+
+### Local processing
+
+- **FFmpeg:** On a dense 30 s storyboard grid (64 or 128 thumbnails), Linux v4.0.0 extracted identical RGB frames and timestamps **5.55–7.03×** faster than v3. Full storyboards were **3.15–3.98×** faster with a changed JPEG quality setting. A 3 s, 24-frame read was essentially unchanged. On macOS, RGB extraction for 48 thumbnails was **5.68×** faster.
+- **Linux OCR:** Parallel Tesseract in v4.0.0 built a cold index of 12 synthetic slides **2.53×** faster end to end than v3.
+- **macOS OCR:** Warm Vision OCR ran **2.0–2.16×** faster on two LVBench training clips with prototype `p4` and preloaded metadata, not the released package.
+- **Linux CUDA speech:** On 160 concatenated TIMIT clips with 1 s of silence after each, switching `faster-whisper` from fixed 30 s windows with word timestamps to voice activity detection with segment timestamps cut word error rate from **9.76% to 2.65%**. Median distance from a matched reference word's midpoint to the returned segment midpoint fell from **7.29 to 0.66 s**. This measures segment localization, not word alignment.
 
 ## Testing and license
 
