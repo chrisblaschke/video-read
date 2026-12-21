@@ -162,47 +162,79 @@ export function similar(a: string, b: string) {
 	return row[b.length] <= budget;
 }
 
+// Only an explicit pipe changes phrase matching. Empty branches must not
+// become browse requests, but standalone "*" and blank queries still can.
+function alternatives(query: string) {
+	return query.includes("|") ? [...new Set(query.split("|").map(q => q.trim()).filter(Boolean))] : [query];
+}
+
 function speechHits(segments: Segment[], query: string, limit: number) {
-	const parts = words(query), phrase = parts.join(" ");
+	const phrases = alternatives(query).map(words);
 	const hit = (i: number, last: number, score: number) => ({
 		start: segments[i].start, end: segments[last].end, score, label: "machine_asr_lead" as const,
 		snippet: segments.slice(i, last + 1).map(s => s.text).join(" ").slice(0, 600),
 	});
 	// Outline/browse requests need evenly spaced examples, not a ranked index.
-	if (!parts.length) {
+	const browse = () => {
 		const n = Math.min(limit, segments.length);
 		return Array.from({ length: n }, (_, i) => Math.floor(i * segments.length / n)).map(i => hit(i,i,1));
-	}
-	const tokens = segments.map(s => words(s.text));
+	};
+	if (!phrases.length) return [];
+	if (phrases.length === 1 && !phrases[0].length) return browse();
+	// Share tokenization and word locations across alternatives. A word counts
+	// once per segment for document frequency, even when spoken repeatedly.
+	const locations = new Map<string, number[]>();
+	const tokens = segments.map((s, i) => {
+		const row = words(s.text);
+		for (const word of new Set(row)) {
+			const indices = locations.get(word);
+			if (indices) indices.push(i);
+			else locations.set(word, [i]);
+		}
+		return row;
+	});
 	const avg = tokens.reduce((n, row) => n + row.length, 0) / segments.length || 1;
+	// Singles (even i+last) and adjacent pairs (odd) have unique keys.
+	const best = new Map<number, SpeechResult["hits"][number]>();
+	for (const parts of phrases) {
+		if (!parts.length) continue;
+		const phrase = parts.join(" ");
+		const { candidates, weights } = speechCandidates(parts, locations, segments.length);
+		for (const i of candidates) {
+			const pair = parts.length > 1 && candidates.has(i + 1) && segments[i + 1].start - segments[i].end <= 3;
+			for (let last = i; last <= (pair ? i+1 : i); last++) {
+				const window = last === i ? tokens[i] : tokens[i].concat(tokens[last]);
+				const freq = new Map<string, number>();
+				for (const t of window) if (weights.has(t)) freq.set(t, (freq.get(t) ?? 0) + 1);
+				let score = 0;
+				for (const [t, f] of freq) score += weights.get(t)! * f * 2.2 / (f + 1.2 * (0.25 + 0.75 * window.length / avg));
+				if (` ${window.join(" ")} `.includes(` ${phrase} `)) score += 20;
+				const key = i + last;
+				if (score > (best.get(key)?.score ?? -Infinity)) best.set(key, hit(i, last, score));
+			}
+		}
+	}
+	const results = [...best.values()];
+	if (phrases.some(p => !p.length)) results.push(...browse());
+	return pickDistinct(results.sort((a,b) => b.score - a.score || a.start - b.start), limit,
+		(a,b) => a.start < b.end && a.end > b.start);
+}
+
+function speechCandidates(parts: string[], locations: Map<string, number[]>, total: number) {
 	const candidates = new Set<number>(), weights = new Map<string, number>();
-	const vocabulary = new Set(tokens.flat());
 	for (const term of new Set(parts)) {
-		if (vocabulary.has(term)) weights.set(term, 1);
-		else if (term.length >= 4) for (const word of vocabulary) {
+		if (locations.has(term)) weights.set(term, 1);
+		else if (term.length >= 4) for (const word of locations.keys()) {
 			if (!weights.has(word) && similar(term, word)) weights.set(word, 0.55);
 		}
 	}
 	for (const [word, weight] of weights) {
-		let count = 0;
-		for (const [i, row] of tokens.entries()) if (row.includes(word)) { candidates.add(i); count++; }
-		weights.set(word, Math.log(1 + (segments.length - count + 0.5) / (count + 0.5)) * weight);
+		const indices = locations.get(word)!;
+		for (const i of indices) candidates.add(i);
+		const count = indices.length;
+		weights.set(word, Math.log(1 + (total - count + 0.5) / (count + 0.5)) * weight);
 	}
-	const results: SpeechResult["hits"] = [];
-	for (const i of candidates) {
-		const pair = parts.length > 1 && candidates.has(i + 1) && segments[i + 1].start - segments[i].end <= 3;
-		for (let last = i; last <= (pair ? i+1 : i); last++) {
-			const window = last === i ? tokens[i] : tokens[i].concat(tokens[last]);
-			const freq = new Map<string, number>();
-			for (const t of window) if (weights.has(t)) freq.set(t, (freq.get(t) ?? 0) + 1);
-			let score = 0;
-			for (const [t, f] of freq) score += weights.get(t)! * f * 2.2 / (f + 1.2 * (0.25 + 0.75 * window.length / avg));
-			if (` ${window.join(" ")} `.includes(` ${phrase} `)) score += 20;
-			results.push(hit(i, last, score));
-		}
-	}
-	return pickDistinct(results.sort((a,b) => b.score - a.score || a.start - b.start), limit,
-		(a,b) => a.start < b.end && a.end > b.start);
+	return { candidates, weights };
 }
 
 // Extractive, not a generated summary. Sample non-empty 45 s buckets in
@@ -551,14 +583,9 @@ async function extract(opts: Search & { meta?: VideoMeta }, count: number) {
 	return readSparseJpegs(file, meta, [...new Set(times)], end, { maxEdge, horizon: 2 }, signal);
 }
 
-function textHits(cards: Card[], query: string, limit: number) {
+function textScorer(query: string) {
 	const terms = words(query), needle = terms.join(""), normalized = fold(needle);
-	const results: TextResult["hits"] = [];
-	const seen = new Set<string>();
-	for (const card of cards) {
-		const tokens = words(card.text), joined = tokens.join("");
-		if (!joined || seen.has(joined)) continue;
-		seen.add(joined);
+	return (tokens: string[], joined: string) => {
 		let score = 0;
 		if (!needle) score = Math.min(40, joined.length) / 40;
 		else if (joined.includes(needle)) score = 1;
@@ -576,9 +603,23 @@ function textHits(cards: Card[], query: string, limit: number) {
 				}
 			}
 		}
+		return score;
+	};
+}
+
+function textHits(cards: Card[], query: string, limit: number) {
+	const scorers = alternatives(query).map(textScorer);
+	const results: TextResult["hits"] = [];
+	const seen = new Set<string>();
+	for (const card of cards) {
+		const tokens = words(card.text), joined = tokens.join("");
+		if (!joined || seen.has(joined)) continue;
+		seen.add(joined);
+		const score = Math.max(0, ...scorers.map(score => score(tokens, joined)));
 		if (score) results.push({ ...card, source: "ocr", score });
 	}
-	return results.sort((a, b) => b.score - a.score || a.pts - b.pts).slice(0, limit);
+	results.sort((a,b) => b.score - a.score || a.pts - b.pts);
+	return query.includes("|") ? pickDistinct(results, limit, (a,b) => a.pts === b.pts) : results.slice(0, limit);
 }
 
 async function recognize(bin: string, swift: boolean, frames: { jpeg: string }[], signal?: AbortSignal) {

@@ -115,6 +115,31 @@ test("OCR reads only JPEGs, normalizes plate punctuation and confusables, dedupl
 	assert.equal((await searchVideoText({ ...options, query: "chapter", maxCandidates: 1 })).indexedFrames, 1);
 });
 
+test("OCR alternatives score whole phrases once per card, deduplicate, then apply one global limit", async t => {
+	const { dir, file, mock, media } = sandbox(t);
+	media();
+	mock("tesseract", `
+	const cards = ['Alpha River ' + 'x'.repeat(2500), 'Beta Stone', 'Gamma Hall', 'unrelated'];
+	const pages = fs.readFileSync(0, 'utf8').trimEnd().split('\\n').map(path => {
+		fs.appendFileSync(process.env.HOME+'/pages', '1');
+		return cards[parseInt(require('node:path').basename(path))];
+	});
+	process.stdout.write(pages.join('\\f'));`);
+	const search = (query: string, limit = 8) => searchVideoText({ file, query, maxCandidates: 4, limit });
+	const query = " | Alphx river | | beta stone | alpha river | gamma hall | ";
+	const first = await search(query);
+	assert.equal(first.cached, false);
+	assert.deepEqual(first.hits.map(h => [h.pts, h.score]), [[0.5,1], [1.5,1], [2.5,1]]);
+	assert.equal(Buffer.byteLength(first.hits[0].text), 2048);
+	const warm = await search(query, 2);
+	assert.equal(warm.cached, true);
+	assert.deepEqual(warm.hits, first.hits.slice(0,2));
+	assert.deepEqual((await search(" | | ")).hits, []);
+	assert.deepEqual((await search("Alpha River Beta Stone")).hits.map(h => [h.pts, h.score]), [[0.5,0.4],[1.5,0.4]]);
+	assert.deepEqual((await search("alphx river | alpha river")).hits, [first.hits[0]]);
+	assert.equal(readFileSync(join(dir, "pages"), "utf8"), "1111");
+});
+
 test("sparse OCR combines spaced troughs, sustained spikes and stratified samples", async t => {
 	const { file, cache, mock, media, dir } = sandbox(t);
 	media(48);
@@ -349,6 +374,32 @@ test("ASR receives only mono PCM, joins adjacent segments and keeps absolute fil
 		assert.match(json, /^[a-f0-9]{64}\.json$/);
 		assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(cache, json), "utf8"))[0]).sort(), ["end", "start", "text"]);
 	}
+});
+
+test("ASR alternatives retain the best overlapping phrase, clip snippets and reuse a single transcript", async t => {
+	const { dir, file, mock, media } = sandbox(t);
+	media();
+	mock("whisper-cli", `
+	fs.appendFileSync(process.env.HOME+'/runs', '1');
+	const transcription = ['quick brown', 'fox jumps', 'unrelated', 'final words ' + 'x'.repeat(800)]
+		.map((text, i) => ({text, offsets: {from: i*500, to: (i+1)*500}}));
+	fs.writeFileSync(process.argv.at(-1)+'.json', JSON.stringify({ transcription }));`);
+	const search = (query: string, limit = 8) => searchVideoSpeech({ file, query, limit });
+	const query = " | quick | final | | brown fox | final words | ";
+	const first = await search(query);
+	assert.equal(first.cached, false);
+	assert.equal(first.digest, undefined);
+	const phrase = await search("brown fox");
+	assert.equal(phrase.cached, true);
+	assert.deepEqual(phrase.hits.map(h => [h.start, h.end, h.snippet]), [[0,1,"quick brown fox jumps"]]);
+	const last = await search("final words");
+	assert.equal(Buffer.byteLength(last.hits[0].snippet), 600);
+	assert.ok(last.hits[0].score > (await search("final")).hits[0].score);
+	assert.deepEqual(first.hits, [last.hits[0], phrase.hits[0]].sort((a,b) => b.score - a.score));
+	assert.deepEqual((await search(query, 1)).hits, [first.hits[0]]);
+	assert.deepEqual((await search("brown | | fox")).hits.map(h => [h.start, h.end]), [[0,0.5],[0.5,1]]);
+	assert.deepEqual((await search(" | | ")).hits, []);
+	assert.equal(readFileSync(join(dir, "runs"), "utf8"), "1");
 });
 
 test("speech slices re-transcribe cut segments and prefer exact indexes, even empty ones", async t => {

@@ -6,7 +6,7 @@ import { tmpdir, homedir } from "node:os";
 import { mkdtempSync, rmSync, appendFileSync, writeFileSync, symlinkSync, existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import register from "../src/index.ts";
-import { videoReader } from "../src/video-read.ts";
+import { VideoError, videoReader } from "../src/video-read.ts";
 
 function fixture(t: TestContext, silent = false) {
   const cwd = mkdtempSync(join(tmpdir(), "astra-video-"));
@@ -96,8 +96,14 @@ test("silent recording: no invented sound, no stale media or remote sources", as
   assert.match(result.content[0].text, /no audio track/);
   assert.ok(!media().some((p: any) => p.type === "input_audio"));
   done("aborted"); assert.equal(media(), undefined);
-  await assert.rejects(run({ ...args, mode: "audio" }), /No audio/);
-  await assert.rejects(run({ ...args, kind: "speech", query: "hello" }), /No audio track/);
+  for (const opts of [{ mode: "audio" }, { kind: "speech", query: "hello" }, { mode: "audio", stream: 0 }]) {
+    await assert.rejects(run({ ...args, ...opts }), (error: Error) => {
+      assert.match(error.message, /No audio track.*duration: 4s.*video: 160x120.*0 audio streams.*frames or storyboard/);
+      assert.ok(!error.message.includes(file));
+      return true;
+    });
+  }
+  assert.equal(media(), undefined);
   await assert.rejects(run({ ...args, fps: 25 }), /32 frames/);
   await assert.rejects(run({ ...args, crop: { x: 150, y: 0, width: 20, height: 20 } }), /crop/);
   await assert.rejects(run({ ...args, file: "https://example.invalid/video.mp4" }), /local/);
@@ -281,6 +287,31 @@ test("high-resolution windows share 18 frames within 36 total and still cap each
   assert.equal(automatic.details.astraMedia.frames, 18);
 });
 
+test("ceil frame counts at 640 and 641px: strict per-window and shared caps survive inheritance and clipping", async t => {
+  const { file, run, done } = fixture(t, true);
+  for (const [maxEdge, per, total] of [[640,32,36], [641,12,18]]) {
+    const args = { file, mode: "frames", maxEdge, fps: 10 };
+    const a = { start: 0, end: per / 10 };
+    const b = { start: 4 - (total - per) / 10, end: 99 };
+    await assert.rejects(run({ ...args, ...a, end: a.end + 0.001 }), new RegExp(`${per+1} frames.*max ${per} frames`));
+    await assert.rejects(run({ ...args, windows: [a, { ...b, start: b.start - 0.001 }] }),
+      new RegExp(`${total+1} frames required.*max ${total} frames across windows`));
+    const ok = await run({ ...args, windows: [a,b] });
+    assert.equal(ok.details.astraMedia.frames, total);
+    assert.match(ok.content[0].text, /Window B .*"clippedAtEnd":true/);
+    done();
+  }
+});
+
+test("an automatic window requires only one slot and never reduces a neighboring explicit rate", async t => {
+  const { file, run } = fixture(t, true);
+  const a = { start: 0, end: 3.2, fps: 10 }, b = { start: 0, end: 0.3, fps: 10 }, auto = { start: 0, end: 4 };
+  await assert.rejects(run({ file, windows: [a, b, auto, auto] }), /37 frames required.*36 frames across windows/);
+  const result = await run({ file, windows: [a, b, auto] });
+  assert.equal(result.details.astraMedia.frames, 36);
+  assert.match(result.content[0].text, /Window C .*"framePTS":\[0\]/);
+});
+
 test("overlapping crops of the same interval retain distinct pixels and labels", async t => {
   const { file, run, media } = fixture(t);
   const windows = [0, 80].map(x => ({ start: 2, end: 3, crop: { x, y: 0, width: 80, height: 80 } }));
@@ -312,8 +343,15 @@ test("batched audio allows 160 seconds paired and 240 audio-only; single reads r
   const file = join(ctx.cwd, "audio.mkv");
   execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=s=16x16:r=1:d=301", "-f", "lavfi", "-i", "sine=d=301:r=8000",
     "-c:v", "ffv1", "-c:a", "pcm_s16le", file]);
-  await assert.rejects(run({ file, start: 0, end: 61 }), /0.001–60 seconds/);
-  await assert.rejects(run({ file, mode: "audio", start: 0, end: 301 }), /0.001–300 seconds/);
+  await assert.rejects(run({ file, start: 0, end: 60.001 }), /0.001–60 seconds/);
+  await assert.rejects(run({ file, mode: "audio", start: 0, end: 300.001 }), /0.001–300 seconds/);
+  const mixed = [{ start: 0, end: 60 }, { start: 121, end: 500, mode: "audio" }, { start: 0, end: 300, mode: "frames" }];
+  await assert.rejects(run({ file, windows: [mixed[0], { ...mixed[1], start: 120.999 }, mixed[2]] }),
+    /240\.001 seconds of audio.*240 seconds across windows A,B/);
+  const clipped = await run({ file, windows: mixed, fps: 1/60 });
+  assert.deepEqual(clipped.details.astraMedia, { frames: 6, audio: 2 });
+  assert.match(clipped.content[0].text, /Window B \[121,301\):.*"clippedAtEnd":true/);
+  media(); done();
   const windows = Array.from({ length: 4 }, (_, i) => ({ start: i * 40, end: (i + 1) * 40 }));
   const paired = await run({ file, windows, fps: 0.1 });
   assert.deepEqual(paired.details.astraMedia, { frames: 16, audio: 4 });
@@ -324,6 +362,54 @@ test("batched audio allows 160 seconds paired and 240 audio-only; single reads r
   done();
   const single = await run({ file, mode: "audio", start: 0, end: 300 });
   assert.deepEqual(single.details.astraMedia, { frames: 0, audio: 1 });
+});
+
+test("long visual spans require frames mode and stop at 3600s after clipping", async t => {
+  const { ctx, run } = fixture(t, true);
+  const file = join(ctx.cwd, "hour.mkv");
+  execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=s=16x16:r=1:d=3601", "-c:v", "ffv1", file]);
+  const args = { file, start: 0, end: 3600.001, fps: 1/1800 };
+  await assert.rejects(run(args), /both: choose 0.001–60 seconds/);
+  await assert.rejects(run({ ...args, mode: "frames" }), /0.001–3600 seconds/);
+  const result = await run({ ...args, start: 1, end: 4000, mode: "frames" });
+  assert.match(result.content[0].text, /"window":\[1,3601\],"clippedAtEnd":true,"framePTS":\[1,1801\]/);
+});
+
+test("one preflight reports span, audio and both frame budgets with no decoding or media charge", async t => {
+  const { ctx, run, media } = fixture(t);
+  const file = join(ctx.cwd, "multi.mkv");
+  execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=s=16x16:r=1:d=301", "-f", "lavfi", "-i", "sine=d=301:r=8000",
+    "-c:v", "ffv1", "-c:a", "pcm_s16le", file]);
+  const peak = observeDecoders(t);
+  const windows = [{ start: 0, end: 61 }, { start: 61, end: 122, maxEdge: 640 }, { start: 122, end: 241, mode: "audio" }];
+  let retry = 0;
+  await assert.rejects(run({ file, windows, maxEdge: 900, fps: 1 }), (e: Error) => {
+    assert.ok(e instanceof VideoError);
+    assert.match(e.message, /Window A \[0,61\):.*0.001–60 seconds.*61 frames.*12 frames/);
+    assert.match(e.message, /Window B \[61,122\):.*0.001–60 seconds.*61 frames.*32 frames/);
+    assert.match(e.message, /241 seconds of audio.*240 seconds/);
+    assert.match(e.message, /61 frames required.*18 frames across windows/);
+    assert.match(e.message, /122 frames required.*36 frames across windows/);
+    retry = Number(/uniform fps <= ([\d.]+)/.exec(e.message)?.[1]);
+    assert.equal(retry, 12/61);
+    return true;
+  });
+  assert.equal(peak(), 0);
+  assert.equal(media(), undefined);
+  const fixed = await run({ file, mode: "frames", windows: windows.slice(0,2), maxEdge: 900, fps: retry });
+  assert.match(fixed.content[0].text, /"audioStreams":1/);
+  assert.match(fixed.content[0].text, /budget left: 168 frames, 24 sheets/);
+  assert.deepEqual(fixed.details.astraMedia, { frames: 24, audio: 0 });
+});
+
+test("single and batched errors include independent option faults alongside frame counts", async t => {
+  const { file, run } = fixture(t);
+  const peak = observeDecoders(t);
+  const a = { start: 0, end: 4, fps: 10, crop: { x: 0, y: 0, width: 161, height: 20 } };
+  await assert.rejects(run({ file, ...a }), /crop.*40 frames.*32 frames.*uniform fps <= 8/);
+  await assert.rejects(run({ file, windows: [a, { start: 0, end: 1, fps: 61, maxEdge: 1800 }] }),
+    /Window A .*crop.*40 frames.*Window B .*maxEdge.*fps.*61 frames.*101 frames required/);
+  assert.equal(peak(), 0);
 });
 
 test("bad batches are rejected before starting any decoders", async t => {
@@ -356,6 +442,18 @@ test("a batch exceeding 6 MiB fails atomically even when either window alone fit
   const result = await run({ file, ...a });
   assert.match(result.content[0].text, /"audioStreams":0/);
   assert.match(result.content[0].text, /budget left: 187 frames/);
+});
+
+test("oversize Ogg audio suggests trimming seconds, stages nothing and leaves budget for retry", async t => {
+  const { ctx, run, media } = fixture(t);
+  const file = join(ctx.cwd, "loud.mkv");
+  execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=s=16x16:r=1:d=160", "-f", "lavfi", "-i",
+    "anoisesrc=r=16000:d=160:seed=17", "-c:v", "ffv1", "-c:a", "pcm_s16le", file]);
+  await assert.rejects(run({ file, mode: "audio", start: 0, end: 160 }), /byte budget.*6 MiB.*Trim audio seconds.*frame count.*maxEdge/);
+  assert.equal(media(), undefined);
+  const retry = await run({ file, start: 0, end: 1 });
+  assert.match(retry.content[0].text, /"duration":160/);
+  assert.match(retry.content[0].text, /budget left: 191 frames, 24 sheets, 23\.9\d MiB/);
 });
 
 test("long intervals default to packet analysis and share a single frame allowance when batched", async t => {
@@ -493,9 +591,9 @@ test("search returns ranked local OCR and ASR leads with verification guidance",
   }
   Object.assign(process.env, { PATH: cwd, TMPDIR: cwd, WHISPER_CLI: "", VIDEO_READ_FASTER_WHISPER_MODEL: join(cwd,"absent"), VIDEO_READ_WHISPER_MODEL: join(cwd,"ggml-base.en.bin") });
   writeFileSync(join(cwd, "ggml-base.en.bin"), "test model");
-  writeFileSync(join(cwd, "tesseract"), `#!${process.execPath}\nprocess.stdout.write(require("node:fs").readFileSync(0,"utf8").trim().split("\\n").map(() => "Chapter Two").join("\\f"));`, { mode: 0o700 });
+  writeFileSync(join(cwd, "tesseract"), `#!${process.execPath}\nprocess.stdout.write(require("node:fs").readFileSync(0,"utf8").trim().split("\\n").map(() => "Chapter Two " + "x".repeat(300)).join("\\f"));`, { mode: 0o700 });
   writeFileSync(join(cwd, "whisper-cli"), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1)+'.json', JSON.stringify({
-    transcription: [{offsets: {from: 0, to: 500}, text: 'Hello Sarah'}]}))`, { mode: 0o700 });
+    transcription: [{offsets: {from: 0, to: 500}, text: 'Hello Sarah ' + 'x'.repeat(300)}]}))`, { mode: 0o700 });
   const args = { file, mode: "search", kind: "speech", query: "Sarah", start: 2, end: 3, limit: 1 };
   for (const bad of [{ query: "" }, { query: "a".repeat(201) }, { kind: undefined }, { limit: 13 }]) await assert.rejects(run({ ...args, ...bad }), /Search requires/);
   const speech = (await run(args)).content[0].text;
@@ -512,6 +610,12 @@ test("search returns ranked local OCR and ASR leads with verification guidance",
   assert.match(ocr, /text discovery leads.*Verify with native video_read/);
   assert.match(ocr, /1\. 2(?:\.\d+)?s .*Chapter Two/);
   assert.doesNotMatch(ocr, /audioStreams/);
+  for (const [kind, query] of [["text", "Two | Chapter Two"], ["speech", "Sarah | Hello Sarah"]]) {
+    const receipt = (await run({ ...args, kind, query })).content[0].text;
+    const snippets = [...receipt.matchAll(/^\d+\. .*?s "(.*)"$/gm)];
+    assert.equal(snippets.length, 1);
+    assert.equal(Buffer.byteLength(snippets[0][1]), 240);
+  }
   assert.equal(media(), undefined);
 });
 
