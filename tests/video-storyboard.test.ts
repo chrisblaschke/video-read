@@ -7,11 +7,11 @@ import { test, type TestContext } from "node:test";
 import { probeVideo } from "../src/video-frames.ts";
 import { generateStoryboard, storyboardTimes } from "../src/video-storyboard.ts";
 
-async function fixture(t: TestContext, size = "96x54", duration = 10) {
+async function fixture(t: TestContext, size = "96x54", duration = 10, filter = "") {
   const dir = mkdtempSync(join(tmpdir(), "pi-storyboard-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "clip.mkv");
-  execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `color=red:s=${size}:r=4:d=${duration}`,
+  execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `color=red:s=${size}:r=4:d=${duration}${filter}`,
     "-output_ts_offset", "3", "-c:v", "ffv1", "-g", "4", path], { timeout: 10000 });
   return { path, meta: await probeVideo(path) };
 }
@@ -71,6 +71,49 @@ test("uniform samples select exact source PTS and deduplicate repeated frames", 
   assert.deepEqual(dense.sheets[0].tiles, [{ id: 1, pts: 0.25, timecode: "00:00" }]);
 });
 
+test("scene sampling finds a one-frame clue on the source clock after a fractional seek", async t => {
+  const { path, meta } = await fixture(t, "96x54", 18, ",drawbox=c=white:t=fill:enable='eq(n,24)'");
+  const opts = { start: 1.125, end: 17.125, samples: 5 };
+  const stock = await generateStoryboard(path, meta, opts);
+  assert.equal(stock.sampling, "uniform");
+  assert.ok(!stock.sheets[0].tiles.some(t => t.pts === 6));
+  const board = await generateStoryboard(path, meta, { ...opts, scene: true });
+  assert.equal(board.sampling, "scene");
+  const [sheet] = board.sheets;
+  assert.deepEqual(sheet.tiles.map(t => t.pts), [1.25, 5.25, 6, 9.25, 13.25]);
+  assert.ok(decode(sheet.data)[(70 * sheet.width + 2 * 256 + 128) * 3 + 1] > 220);
+});
+
+test("scene sampling scales spacing on short spans and falls back on scan timeout", async t => {
+  const shortPlan = storyboardTimes(0, 30, 48, [13.8], { minSpacingSec: 0.5 });
+  assert.equal(shortPlan.sampling, "hybrid");
+  assert.ok(shortPlan.targets.includes(13.8));
+  const { path, meta } = await fixture(t, "96x54", 18, ",drawbox=c=white:t=fill:enable='eq(n,24)'");
+  const opts = { start: 1.125, end: 17.125, samples: 5 };
+  const stock = await generateStoryboard(path, meta, opts);
+  const timeout = AbortSignal.timeout;
+  let timedOut = 0;
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    if (ms === 15_000) { timedOut++; return AbortSignal.abort(new DOMException("Timed out", "TimeoutError")); }
+    return timeout.call(AbortSignal, ms);
+  });
+  const fallback = await generateStoryboard(path, meta, { ...opts, scene: true });
+  assert.equal(timedOut, 1);
+  assert.equal(fallback.sampling, "uniform");
+  assert.deepEqual(fallback.sheets[0].tiles, stock.sheets[0].tiles);
+});
+
+test("scene sampling falls back to the original uniform grid without cuts", async t => {
+  const { path, meta } = await fixture(t);
+  const opts = { start: 1, end: 9, samples: 5 };
+  const stock = await generateStoryboard(path, meta, opts);
+  for (const scene of [false, true]) {
+    const board = await generateStoryboard(path, meta, { ...opts, scene });
+    assert.equal(board.sampling, "uniform");
+    assert.deepEqual(board.sheets[0].tiles, stock.sheets[0].tiles);
+  }
+});
+
 test("hybrid keeps 80% uniform, rejects close cues, and spreads spare slots without duplicates", () => {
   const { targets, sampling } = storyboardTimes(10, 810, 100, [9, 10, 13.49, 13.5, 13.6, 14, 427, 625, 810, NaN]);
   assert.equal(sampling, "hybrid");
@@ -89,7 +132,7 @@ test("hybrid prioritizes spaced candidates in input order", () => {
   assert.deepEqual(targets, [0,1.25,2.5,3,3.75,5,6.25,7.5,8.1,8.75]);
 });
 
-test("packet peaks and troughs both contribute; packet failure restores the exact uniform grid", async t => {
+test("failed scene scan retains packet peaks and troughs; packet failure restores the exact uniform grid", async t => {
   const { path } = await fixture(t);
   execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=96x54:r=2:d=1020", "-vf",
     "drawbox=c=black:t=fill:enable='eq(floor(t),49)',noise=alls=100:allf=t+u:enable='eq(floor(t),149)'", "-c:v", "ffv1", "-g", "1", path]);
@@ -101,14 +144,22 @@ test("packet peaks and troughs both contribute; packet failure restores the exac
   assert.ok(pts.includes(49.5) && pts.includes(149.5), String(pts));
   for (let i = 0; i < 51; i++) assert.ok(pts.includes(i * 20));
   const proto = ChildProcess.prototype as any, spawn = proto.spawn;
-  let failures = 0;
+  let failures = 0, scans = 0, failPackets = false;
   t.mock.method(proto, "spawn", function(this: ChildProcess, options: any) {
-    if (options.file === "ffprobe" && options.args.includes("packet=pts,size")) {
+    if (options.args.includes("-skip_frame")) {
+      scans++;
+      options.file = "missing-scene-scanner-for-test";
+    } else if (failPackets && options.file === "ffprobe" && options.args.includes("packet=pts,size")) {
       failures++;
       options.file = "missing-ffprobe-for-test";
     }
     return spawn.call(this, options);
   });
+  const hybrid = await generateStoryboard(path, meta, { ...opts, scene: true });
+  assert.equal(scans, 1);
+  assert.equal(hybrid.sampling, "hybrid");
+  assert.deepEqual(hybrid.sheets.flatMap(s => s.tiles.map(t => t.pts)), pts);
+  failPackets = true;
   const fallback = await generateStoryboard(path, meta, opts);
   assert.equal(failures, 1);
   assert.equal(fallback.sampling, "uniform");
@@ -137,8 +188,10 @@ test("sheet count, serialized bytes and cancellation are hard limits", async t =
     { samples: 0 }, { start: -1 }, { end: NaN }, { end: 0 }, { samples: 1.5 }])
     await assert.rejects(generateStoryboard(path, meta, { ...opts, ...invalid }), /budget/);
   await assert.rejects(generateStoryboard(path, meta, { ...opts, maxBytes: 100 }), /byte budget/);
-  const abort = new AbortController();
-  const pending = generateStoryboard(path, meta, opts, abort.signal);
-  abort.abort(new Error(path));
-  await assert.rejects(pending, { name: "AbortError", message: "Video read cancelled" });
+  for (const scene of [false, true]) {
+    const abort = new AbortController();
+    const pending = generateStoryboard(path, meta, { ...opts, scene }, abort.signal);
+    abort.abort(new Error(path));
+    await assert.rejects(pending, { name: "AbortError", message: "Video read cancelled" });
+  }
 });

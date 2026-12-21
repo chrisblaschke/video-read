@@ -54,6 +54,19 @@ test("PCM impulse times, spectral flux, silence and strict interval end survive 
   assert.deepEqual(silence, [{ start: 1, end: 1.5 }, { start: 1.51, end: 2.34 }, { start: 2.36, end: 4 }]);
 });
 
+test("dense recovers rapid doublets but suppresses <=50 ms pairs and an 80 ms echo below 35% of the strike", async t => {
+  const pcm = pulses(4.5, [.5, .58, 1.5, 1.65, 2.5, 2.58, 3.5, 3.545]);
+  for (let i = 2580 * 16 * 2; i < 2590 * 16 * 2; i += 2)
+    pcm.writeInt16LE(Math.round(pcm.readInt16LE(i) * .32), i);
+  const { path, meta } = await fixture(t, "color=black:s=32x32:r=4:d=4.5", pcm);
+  const stock = await analyzeAudioEvents(path, meta);
+  assert.deepEqual(await analyzeAudioEvents(path, meta, { dense: false }), stock);
+  assert.equal(stock.events.length, 4);
+  const dense = await analyzeAudioEvents(path, meta, { dense: true });
+  assert.deepEqual(dense.events.map(e => e.time), [.5, .58, 1.5, 1.65, 2.5, 3.5]);
+  assert.deepEqual(dense.silence, stock.silence);
+});
+
 test("an onset on a two-minute chunk boundary is detected once, without splitting silence or shifting later peaks", async t => {
   const { path, meta } = await fixture(t, "color=black:s=32x32:r=1:d=122", pulses(122, [120,121.236]));
   const { events, silence } = await analyzeAudioEvents(path, meta);

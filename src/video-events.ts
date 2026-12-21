@@ -97,7 +97,7 @@ function rms(sum: Float64Array, a: number, b: number) {
 	return Math.sqrt((sum[b] - sum[a]) / (b - a));
 }
 
-function onsets({ power, bands, ms }: ReturnType<typeof energies>, offset: number) {
+function onsets({ power, bands, ms }: ReturnType<typeof energies>, offset: number, dense: boolean) {
 	// Match the locator's 5 ms attack minus 15 ms background. Refine each
 	// local peak on the 1 ms clock, then check positive spectral flux and the
 	// preceding 120 ms noise floor. A level step alone need not be an impulse.
@@ -120,16 +120,32 @@ function onsets({ power, bands, ms }: ReturnType<typeof energies>, offset: numbe
 	for (const peak of peaks.sort((a,b) => b.score - a.score)) {
 		const i = Math.round((peak.time - offset) * 1000);
 		if (blocked[i]) continue;
-		blocked.fill(1, Math.max(0, i - 200), i + 201);
+		if (dense) blocked.fill(1, Math.max(0, i - 50), i + 51);
+		else blocked.fill(1, Math.max(0, i - 200), i + 201);
 		picked.push(peak);
 	}
 	return picked.sort((a,b) => a.time - b.time);
 }
 
+// Compare only with retained strikes, including those across a chunk boundary.
+function rejectEchoes(events: Onset[]) {
+	const kept: Onset[] = [];
+	for (const peak of events) {
+		let echo = false;
+		for (let i = kept.length - 1; i >= 0; i--) {
+			const prev = kept[i];
+			if (Math.round((peak.time - prev.time) * 1000) > 200) break;
+			if (peak.score < 0.35 * prev.score) { echo = true; break; }
+		}
+		if (!echo) kept.push(peak);
+	}
+	return kept;
+}
+
 export async function analyzeAudioEvents(path: string, meta: VideoMeta,
-	opts: Range & { stream?: number } = {}, signal?: AbortSignal) {
+	opts: Range & { stream?: number; dense?: boolean } = {}, signal?: AbortSignal) {
 	if (signal?.aborted) throw cancelled();
-	const { stream = 0 } = opts;
+	const { stream = 0, dense = false } = opts;
 	const events: Onset[] = [], silence: Span[] = [];
 	if (!meta.audioStreams) return { events, silence };
 	const { start, end } = interval(meta, opts, signal);
@@ -156,12 +172,12 @@ export async function analyzeAudioEvents(path: string, meta: VideoMeta,
 		const energy = energies(stdout);
 		const to = Math.min(energy.ms, from + 120000);
 		if (to <= from) { finishSilence(base); continue; } // Delayed track.
-		events.push(...onsets(energy, offset).filter(e => e.time >= base && e.time < base + 120));
+		events.push(...onsets(energy, offset, dense).filter(e => e.time >= base && e.time < base + 120));
 		for (let i = from; i < to; i += 10) {
 			if (rms(energy.power, i, Math.min(to, i+10)) <= threshold) quiet ??= atMs(offset, i);
 			else finishSilence(atMs(offset, i));
 		}
 		if (to < from + 120000 || elapsed + 120 >= end - start) finishSilence(atMs(offset, to));
 	}
-	return { events, silence };
+	return { events: dense ? rejectEchoes(events) : events, silence };
 }

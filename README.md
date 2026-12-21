@@ -89,8 +89,8 @@ Without a pin, `whisper-cli` model discovery checks `~/.cache/whisper`, `~/.loca
 
 The first read includes duration, dimensions, frame rate and audio track count. Use `windows` to batch up to eight intervals. The limits are 32 frames per window and 36 per batch. Frames requested with `maxEdge` above 640 px also count toward limits of 12 per window and 18 per batch. Multiple windows share 240 seconds of audio and 6 MiB. Check the receipt for actual frame times and gaps. Samples do not establish continuous coverage.
 
-- **Storyboards:** For spans over 15 minutes with at least 48 samples, hybrid selection keeps about 80% of the grid uniform and uses packet-size peaks and troughs for extra moments. Shorter spans and missing packet data use a uniform grid. Packet sizes are motion proxies, not proof of an event.
-- **Events:** The detector suppresses weaker peaks within 200 ms of a stronger one. Millisecond bins do not guarantee millisecond accuracy.
+- **Storyboards:** For spans over 15 minutes with at least 48 samples, hybrid selection keeps about 80% of the grid uniform and uses packet-size peaks and troughs for extra moments. Shorter spans and missing packet data use a uniform grid. Packet sizes are motion proxies, not proof of an event. Set `scene: true` on any span to look for brief visual clues at keyframe cuts. If no cuts fit or the scan fails, the usual sampling applies.
+- **Events:** By default, the detector suppresses weaker peaks within 200 ms of a stronger one. For rapid impacts, set `dense: true` with audio events. This narrows suppression to 50 ms but still rejects possible echoes below 35% of a preceding peak within 200 ms. Millisecond bins do not guarantee millisecond accuracy.
 - **Search:** Apple Vision warms up with one frame before splitting work across up to four shards. Linux uses Tesseract. macOS speech search uses `whisper-cli`. Linux discovers CUDA and cuDNN libraries in the Python environment, tries `faster-whisper`, then falls back to `whisper-cli` if configured. Speech search re-transcribes a range if it cuts through a cached segment. If transcription fails, a warning marks any overlapping context returned with its original times. Verify hits against frames or audio. A miss does not prove absence.
 - **Pi requests:** The extension runs sequentially. It stores text receipts in tool history and attaches media to matching provider call IDs. Within a user request it replays byte-identical serialized outputs across retries and later tool calls so the prompt prefix remains eligible for cache hits. The 26 MiB retention limit evicts oldest outputs first. A new request, final turn, abort, model switch or session change clears the retained media.
 
@@ -131,7 +131,7 @@ Both versions totaled 221/256 across validation and blind runs. The protocols an
 
 ### Tool footprint
 
-Standalone v4.0.0 `video_read` parameters occupy **1,692 bytes / 425 `o200k_base` tokens**. The full Codex function (`strict: null`) occupies **2,741 bytes / 662 tokens**. The Pi v3 → v4 comparison combined `video_read` and `listen`: 2,057 → 1,120 tokens for the tool definitions and 6,697 → 3,001 bytes for parameter JSON.
+Standalone `video_read` parameters occupy **1,885 bytes / 467 `o200k_base` tokens**. The full Codex function (`strict: null`) occupies **2,934 bytes / 704 tokens**. The Pi v3 → v4 comparison combined `video_read` and `listen`: 2,057 → 1,120 tokens for the tool definitions and 6,697 → 3,001 bytes for parameter JSON.
 
 ### Local processing
 

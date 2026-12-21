@@ -6,6 +6,7 @@ import { tmpdir, homedir } from "node:os";
 import { mkdtempSync, rmSync, appendFileSync, writeFileSync, symlinkSync, existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import register from "../src/index.ts";
+import { videoReader } from "../src/video-read.ts";
 
 function fixture(t: TestContext, silent = false) {
   const cwd = mkdtempSync(join(tmpdir(), "astra-video-"));
@@ -361,6 +362,7 @@ test("long intervals default to packet analysis and share a single frame allowan
   const { ctx, run, media } = fixture(t);
   const file = join(ctx.cwd, "long.mkv");
   execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=s=16x16:r=1:d=610", "-c:v", "ffv1", file]);
+  await assert.rejects(run({ file, mode: "events", dense: true }), /requires audio events/);
   const packet = (await run({ file, mode: "events" })).content[0].text;
   assert.match(packet, /Packet-size/);
   assert.doesNotMatch(packet, /Acoustic|No audio track/);
@@ -431,10 +433,34 @@ test("storyboards default to 48 moments across spans and honor overrides", async
 test("mode inference rejects conflicting discovery options and respects explicit modes", async t => {
   const { file, run } = fixture(t);
   for (const args of [{ kind: "text", samples: 12 }, { samples: 64, eventKind: "packet" },
-    { query: "*", mode: "events" }, { mode: "frames", samples: 4 }])
+    { query: "*", mode: "events" }, { mode: "frames", samples: 4 },
+    { mode: "storyboard", dense: true }, { mode: "events", scene: true },
+    { mode: "frames", dense: false }, { mode: "audio", scene: false }])
     await assert.rejects(run({ file, ...args }), /selected mode/);
+  for (const args of [{ mode: "events", dense: "false" }, { mode: "storyboard", scene: 1 }])
+    await assert.rejects(run({ file, ...args }), /booleans/);
   for (const args of [{ query: "*" }, { kind: "speech" }])
     await assert.rejects(run({ file, ...args }), /Search requires/);
+});
+
+test("videoReader routes dense to audio events and scene cuts to storyboard tiles", async t => {
+  const { ctx } = fixture(t);
+  const file = join(ctx.cwd, "clues.mkv");
+  execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+    "color=black:s=96x54:r=4:d=12,drawbox=c=white:t=fill:enable='eq(n,20)'",
+    "-f", "lavfi", "-i", "aevalsrc='sin(4000*PI*t)*(between(t,0.5,0.51)+between(t,0.58,0.59))':s=16000:d=12",
+    "-c:a", "pcm_s16le", "-c:v", "ffv1", "-g", "4", file]);
+  const read = videoReader();
+  await assert.rejects(read(file, "id", { file, mode: "events", eventKind: "packet", dense: true }), /requires audio events/);
+  const stock = await read(file, "id", { file, mode: "events", eventKind: "audio" });
+  assert.doesNotMatch(stock.receipt, /dense/);
+  assert.match(stock.receipt, /Acoustic onsets \(1\/1,/);
+  const hits = await read(file, "id", { file, mode: "events", eventKind: "audio", dense: true });
+  assert.match(hits.receipt, /dense: 50 ms spacing/);
+  assert.match(hits.receipt, /Acoustic onsets \(2\/2, ms precision\) \[0.5,0.58\]/);
+  const board = await read(file, "id", { file, mode: "storyboard", samples: 4, scene: true });
+  assert.match(board.receipt, /scene balanced, 4\/4 moments: .*#03=5s/);
+  assert.ok(board.blocks?.[0].sheet);
 });
 
 test("events give bounded packet and acoustic leads, not media or invented coverage", async t => {

@@ -1,11 +1,12 @@
 // Contact sheets for trusted local video. Decode each moment once, compose in
 // RGB and encode only the final sheet. No platform fonts or drawtext required.
 import { VideoError } from "./errors.ts";
+import { ffmpegTime } from "./media-audio.ts";
 import { analyzePacketStats, pickDistinct } from "./video-events.ts";
-import { cancelled, jpegEncoder, readThumbnails, runVideoTool, videoPool, type VideoMeta } from "./video-frames.ts";
+import { cancelled, jpegEncoder, readThumbnails, runVideoTool, videoClock, videoInput, videoPool, type VideoMeta } from "./video-frames.ts";
 
 const side = 4, capacity = side ** 2, byteLimit = 6 * 1024 * 1024;
-type StoryboardOptions = { start: number; end: number; samples: number; maxSheets?: number; maxBytes?: number };
+type StoryboardOptions = { start: number; end: number; samples: number; scene?: boolean; maxSheets?: number; maxBytes?: number };
 type Tile = { id: number; pts: number; timecode: string };
 
 // Five bits per row, MSB left. A narrow colon/space keeps even #128 and
@@ -59,11 +60,42 @@ async function packetCandidates(path: string, meta: VideoMeta, start: number, en
 	}
 }
 
-export function storyboardTimes(start: number, end: number, samples: number, candidates: readonly number[] = []) {
+async function sceneCandidates(path: string, meta: VideoMeta, start: number, end: number, signal?: AbortSignal) {
+	const deadline = AbortSignal.timeout(15_000);
+	const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
+	try {
+		// Keep integer source PTS: input seeking resets pts_time without -copyts,
+		// and its rounded text can push a thumbnail past the actual cut.
+		const { stderr } = await runVideoTool("ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "info", "-nostats",
+			"-copyts", "-filter_threads", "1", "-skip_frame", "nokey", ...videoInput,
+			"-ss", ffmpegTime(start), "-t", ffmpegTime(end - start), "-i", path, "-map", `0:${meta.streamIndex}`, "-an",
+			"-vf", "scale=128:72,select='gt(scene,0.15)',metadata=print:key=lavfi.scene_score,showinfo", "-f", "null", "-"],
+			stop, { maxBuffer: 16 * 1024 * 1024 });
+		const clock = videoClock(meta);
+		const cuts: { time: number; score: number }[] = [];
+		let previous = -Infinity;
+		const frames = /lavfi\.scene_score=([\d.]+)\s+.*?\bn:\s*\d+\s+pts:\s*(-?\d+)\s+pts_time:/g;
+		for (const [, value, pts] of stderr.toString().matchAll(frames)) {
+			const time = clock.seconds(Number(pts)), score = Number(value);
+			if (!(time >= start && time < end) || !Number.isFinite(score)) continue;
+			// One cut per burst, preferring the first unless a stronger cut follows.
+			if (time - previous >= 3) { cuts.push({ time, score }); previous = time; }
+			else if (score > cuts.at(-1)!.score) cuts[cuts.length - 1] = { time, score };
+		}
+		return cuts.sort((a,b) => b.score - a.score).map(c => c.time);
+	} catch {
+		if (signal?.aborted) throw cancelled();
+		return []; // A failed or slow scan must not prevent a normal storyboard.
+	}
+}
+
+export function storyboardTimes(start: number, end: number, samples: number, candidates: readonly number[] = [],
+	{ minSpacingSec }: { minSpacingSec?: number } = {}) {
 	const grid = (n: number) => Array.from({ length: n }, (_, i) => start + i * (end - start) / n);
 	const count = Math.round(samples * 0.8), step = (end - start) / count;
+	const spacing = minSpacingSec === undefined ? 0.35 * step : Math.min(minSpacingSec, 0.35 * step);
 	const times = pickDistinct(candidates.filter(t => t >= start && t < end), samples,
-		(a,b) => Math.abs(a-b) < 0.35 * step, grid(count));
+		(a,b) => Math.abs(a-b) < spacing, grid(count));
 	if (times.length === count) return { targets: grid(samples), sampling: "uniform" as const };
 	const occupied = new Set(times.slice(count).map(t => Math.floor((t - start) / step)));
 	// Spread any unfilled slots evenly over the remaining whole grid intervals.
@@ -75,6 +107,17 @@ export function storyboardTimes(start: number, end: number, samples: number, can
 	return { targets: times.sort((a,b) => a - b), sampling: "hybrid" as const };
 }
 
+async function storyboardPlan(path: string, meta: VideoMeta, opts: StoryboardOptions, signal?: AbortSignal) {
+	const { start, end, samples } = opts;
+	if (opts.scene) {
+		const cuts = await sceneCandidates(path, meta, start, end, signal);
+		const plan = storyboardTimes(start, end, samples, cuts, { minSpacingSec: 0.5 });
+		if (plan.sampling !== "uniform") return { targets: plan.targets, sampling: "scene" as const };
+	}
+	const candidates = end - start > 900 && samples >= 48 ? await packetCandidates(path, meta, start, end, signal) : [];
+	return storyboardTimes(start, end, samples, candidates);
+}
+
 class StoryboardByteLimit extends VideoError {}
 export async function generateStoryboard(path: string, meta: VideoMeta, opts: StoryboardOptions, signal?: AbortSignal) {
 	if (signal?.aborted) throw cancelled();
@@ -83,8 +126,7 @@ export async function generateStoryboard(path: string, meta: VideoMeta, opts: St
 		!Number.isInteger(maxSheets) || maxSheets < 1 || maxSheets > 8 || !Number.isInteger(samples) || samples < 1 ||
 		samples > maxSheets * capacity || !Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > byteLimit)
 		throw new VideoError("Invalid storyboard interval, samples, sheet or byte budget");
-	const candidates = end - start > 900 && samples >= 48 ? await packetCandidates(path, meta, start, end, signal) : [];
-	const { targets, sampling } = storyboardTimes(start, end, samples, candidates);
+	const { targets, sampling } = await storyboardPlan(path, meta, opts, signal);
 	const size = tileSize(meta, "balanced");
 	const frames = await readThumbnails(path, meta, targets, end, size, signal);
 	const board = await renderSheets(frames, size, maxBytes, signal).catch(async error => {

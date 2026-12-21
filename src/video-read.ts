@@ -13,7 +13,8 @@ type Window = Pick<FrameOptions, "start" | "end" | "crop"> & { mode?: WindowMode
 export type VideoArgs = Partial<Omit<Window, "mode">> & {
 	file: string; stream?: number;
 	mode?: WindowMode | "storyboard" | "search" | "events"; windows?: Window[];
-	samples?: number; kind?: "text" | "speech"; query?: string; limit?: number; eventKind?: "all" | "packet" | "audio";
+	samples?: number; scene?: boolean; eventKind?: "all" | "packet" | "audio"; dense?: boolean;
+	kind?: "text" | "speech"; query?: string; limit?: number;
 };
 export type VideoBlock = {
 	label?: string; frames: Awaited<ReturnType<typeof readFrames>>; audio?: Awaited<ReturnType<typeof decodeAudio>>; sheet?: string;
@@ -43,9 +44,13 @@ export const videoSpec = {
 			mode: { type: "string", enum: [...windowModes, "storyboard", "search", "events"] },
 			windows: { type: "array", minItems: 1, maxItems: maxWindows, description: "frames/both/audio only. Replace start/end; inherit defaults. 32 frames each, 36 total.",
 				items: { type: "object", additionalProperties: false, required: ["start", "end"], properties: { ...windowFields, mode: { type: "string", enum: windowModes } } } },
-			samples: { ...integer, minimum: 4, maximum: 128, description: "Storyboard only. Omit for long videos." }, kind: { type: "string", enum: ["text", "speech"] },
+			samples: { ...integer, minimum: 4, maximum: 128, description: "Storyboard only. Omit for long videos." },
+			scene: { type: "boolean", description: "storyboard only: keyframe scene cuts for brief visual clues." },
+			kind: { type: "string", enum: ["text", "speech"] },
 			query: { type: "string", minLength: 1, maxLength: 200 }, limit: { ...integer, minimum: 1, maximum: 12 },
-			eventKind: { type: "string", enum: ["all", "packet", "audio"] }, stream: { ...integer, minimum: 0 },
+			eventKind: { type: "string", enum: ["all", "packet", "audio"] },
+			dense: { type: "boolean", description: "events only: 50 ms spacing for rapid impacts." },
+			stream: { ...integer, minimum: 0 },
 		},
 	},
 } as const;
@@ -143,11 +148,12 @@ async function events(path: string, meta: VideoMeta, args: VideoArgs, start: num
 	const kind = args.eventKind ?? (end - start <= 600 ? "all" : "packet");
 	if (!["packet", "all", "audio"].includes(kind)) throw new VideoError("Invalid eventKind.");
 	if (kind === "packet" && args.stream !== undefined) throw new VideoError("stream requires audio events.");
+	if (kind === "packet" && args.dense) throw new VideoError("dense requires audio events.");
 	const [packet, audio] = await Promise.all([
 		kind !== "audio" && analyzePacketStats(path, meta, { start, end, limit: 12, minSpacing: Math.min(15, Math.max(1,(end-start)/24)) }, signal),
-		kind !== "packet" && analyzeAudioEvents(path, meta, { start, end, stream: args.stream }, signal),
+		kind !== "packet" && analyzeAudioEvents(path, meta, { start, end, stream: args.stream, dense: args.dense }, signal),
 	]);
-	const lines = [`Event leads [${start},${end}) in seconds. Verify with native video_read.`];
+	const lines = [`Event leads [${start},${end}) in seconds${args.dense ? " (dense: 50 ms spacing)" : ""}. Verify with native video_read.`];
 	const ranges = (items: { start: number; end: number }[]) => JSON.stringify(items.map(x => [x.start,x.end]));
 	if (packet) lines.push(`Packet-size proxies: low motion/title-card troughs ${ranges(packet.lowMotionWindows)}; high motion peaks ${ranges(packet.highMotionWindows)}`);
 	if (audio) {
@@ -170,9 +176,12 @@ export function videoReader() {
 		const mode = args.mode ?? (searchOpts ? "search" : args.samples !== undefined ? "storyboard" : args.eventKind !== undefined ? "events" : "both");
 		const discovery = mode === "storyboard" || mode === "search" || mode === "events";
 		if ((discovery && [args.windows, args.fps, args.crop, args.maxEdge].some(x => x !== undefined)) ||
-			(mode !== "storyboard" && args.samples !== undefined) || (mode !== "events" && args.eventKind !== undefined) ||
+			(mode !== "storyboard" && (args.samples !== undefined || args.scene !== undefined)) ||
+			(mode !== "events" && (args.eventKind !== undefined || args.dense !== undefined)) ||
 			(mode !== "search" && (searchOpts || args.limit !== undefined)))
 			throw new VideoError("Use only options for the selected mode. Discovery modes cannot take windows or frame options.");
+		if ((args.dense !== undefined && typeof args.dense !== "boolean") || (args.scene !== undefined && typeof args.scene !== "boolean"))
+			throw new VideoError("dense and scene must be booleans.");
 		const cached = sources.get(path);
 		if (cached && cached.identity !== identity) throw new VideoError("Recording changed during inspection. Start a new request.");
 		const source = cached ?? { identity, meta: await probeVideo(path, signal), shown: false };
@@ -225,7 +234,7 @@ export function videoReader() {
 				// Leave room for the tile map and metadata before testing encoded sheet sizes.
 				const receiptReserve = Buffer.byteLength(prefix) + 256 + samples * 32;
 				const { sheets, totalMoments, totalBytes, layout, sampling } = await generateStoryboard(path, meta,
-					{ start, end, samples, maxSheets, maxBytes: allowance - bytes - receiptReserve }, stop);
+					{ start, end, samples, scene: args.scene, maxSheets, maxBytes: allowance - bytes - receiptReserve }, stop);
 				charge(totalBytes);
 				const map = sheets.flatMap(s => s.tiles.map(t => `#${String(t.id).padStart(2,"0")}=${Number(t.pts.toFixed(1))}s`));
 				return finish(`Storyboard [${start},${end}) ${sampling} ${layout}, ${totalMoments}/${samples} moments: ${map.join(" ")}`,
