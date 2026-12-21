@@ -30,14 +30,16 @@ Use Node.js **22.6+**, `ffmpeg` and `ffprobe` **6+**. Use trusted local MP4/MOV,
 
 ### Pi extension
 
+Replace `OWNER` with the repository owner shown in the GitHub URL.
+
 ```sh
-pi install git:github.com/chrisblaschke/video-read
+pi install git:github.com/OWNER/video-read
 ```
 
 Or try a checkout for one session:
 
 ```sh
-git clone https://github.com/chrisblaschke/video-read
+git clone https://github.com/OWNER/video-read
 cd video-read
 pi -e ./src/index.ts
 ```
@@ -87,11 +89,12 @@ Without a pin, `whisper-cli` model discovery checks `~/.cache/whisper`, `~/.loca
 | `search` | Ranked timestamps and snippets | Use `kind: "text"` for OCR or `kind: "speech"` for ASR. Supply `query`; `"*"` gives a speech outline. |
 | `events` | Up to 32 acoustic onsets in 1 ms bins, silence and packet-size peaks or troughs | Locate impacts or likely motion changes. Use `eventKind: "audio"` to request sound timing on spans over 10 minutes. |
 
-The first read includes duration, dimensions, frame rate and audio track count. Use `windows` to batch up to eight intervals. The limits are 32 frames per window and 36 per batch. Frames requested with `maxEdge` above 640 px also count toward limits of 12 per window and 18 per batch. Multiple windows share 240 seconds of audio and 6 MiB. Check the receipt for actual frame times and gaps. Samples do not establish continuous coverage.
+The first read includes duration, dimensions, frame rate and audio track count. Use `windows` to batch up to eight intervals. The limits are 32 frames per window and 36 per batch. Frames requested with `maxEdge` above 640 px also count toward limits of 12 per window and 18 per batch. Multiple windows share 240 seconds of audio. Each call has a 6 MiB limit. Before decoding, `video_read` reports per-window faults and batch limit violations together. If the frame count is too high, it suggests a uniform `fps` that fits the frame limits. Check the receipt for actual frame times and gaps. Samples do not establish continuous coverage.
 
 - **Storyboards:** For spans over 15 minutes with at least 48 samples, hybrid selection keeps about 80% of the grid uniform and uses packet-size peaks and troughs for extra moments. Shorter spans and missing packet data use a uniform grid. Packet sizes are motion proxies, not proof of an event. Set `scene: true` on any span to look for brief visual clues at keyframe cuts. If no cuts fit or the scan fails, the usual sampling applies.
 - **Events:** By default, the detector suppresses weaker peaks within 200 ms of a stronger one. For rapid impacts, set `dense: true` with audio events. This narrows suppression to 50 ms but still rejects possible echoes below 35% of a preceding peak within 200 ms. Millisecond bins do not guarantee millisecond accuracy.
-- **Search:** Apple Vision warms up with one frame before splitting work across up to four shards. Linux uses Tesseract. macOS speech search uses `whisper-cli`. Linux discovers CUDA and cuDNN libraries in the Python environment, tries `faster-whisper`, then falls back to `whisper-cli` if configured. Speech search re-transcribes a range if it cuts through a cached segment. If transcription fails, a warning marks any overlapping context returned with its original times. Verify hits against frames or audio. A miss does not prove absence.
+- **Search queries:** For text or speech, separate alternatives with `|`, as in `"query": "red fox | blue jay"`. Each phrase scores separately and the results share one `limit`. Use `"*"` alone for a speech outline. `"foo | *"` searches only for `foo`, and `" | "` is invalid.
+- **Search backends:** Apple Vision warms up with one frame before splitting work across up to four shards. Linux uses Tesseract. macOS speech search uses `whisper-cli`. Linux discovers CUDA and cuDNN libraries in the Python environment, tries `faster-whisper`, then falls back to `whisper-cli` if configured. Speech search re-transcribes a range if it cuts through a cached segment. If transcription fails, a warning marks any overlapping context returned with its original times. Verify hits against frames or audio. A miss does not prove absence.
 - **Pi requests:** The extension runs sequentially. It stores text receipts in tool history and attaches media to matching provider call IDs. Within a user request it replays byte-identical serialized outputs across retries and later tool calls so the prompt prefix remains eligible for cache hits. The 26 MiB retention limit evicts oldest outputs first. A new request, final turn, abort, model switch or session change clears the retained media.
 
 ## Verified benchmarks
@@ -103,6 +106,24 @@ The question-answering runs used GPT-6.3 Astra High. Costs are API-equivalent to
 On the same 18 short MP4s and prompts, standalone **v4.0.0 answered 18/18 correctly** versus **4/18** for 12 uniformly spaced frames plus a full Whisper transcript. The difference was **+77.8 percentage points** (95% paired bootstrap CI by clip: [+55.6, +94.4] pp). No answer repeated a planted subtitle or metadata decoy (0/9 in each setup).
 
 The baseline solved all four speech questions but missed the brief flashes, small UI text and acoustic strikes. Each category used one synthetic template, with one run per clip and setup. These results don't estimate performance on real footage. Pi v3 also scored 18/18. Mean tool time fell from 1.77 s to **0.53 s** with v4.0.0, but these short clips cost **$0.0036 more per question** than v3.
+
+### Dec 21, 2026: interleaved validation and controls
+
+On `gpt-6.3-astra` (high), `0255d59` answered one more question correctly than the same-run `v3-r5` baseline. The 84 questions across 30 videos (`lv-val` + `mme2-val`) were development data, not a blind test. The 95% paired bootstrap intervals resample videos. The intervals for accuracy and wall time include zero.
+
+| Measure | `v3-r5` | `0255d59` | Change | 95% CI for change |
+| --- | ---: | ---: | ---: | ---: |
+| Pooled accuracy | 75/84 (89.29%) | 76/84 (90.48%) | +1.19 pp | [−3.85, +6.41] pp |
+| Video-MME-v2 official nonlinear group score | 83.85% | 85.42% | | |
+| API-equivalent cost per question | $0.1046 | $0.0870 | −16.9% | [−$0.0246, −$0.0107] |
+| Mean wall time per question | 28.67 s | 24.93 s | −3.73 s | [−10.09, +1.14] s |
+| Tool errors | 18 | 7 | −61% | [−20, −4] errors |
+| Aborts | 1 | 0 | | |
+
+- **`dev`:** `0255d59` passed 55/56 checks for $0.895 API-equivalent. The only miss was a grader format mismatch: `"three days"` versus `"3"`.
+- **AI-generated tennis rally:** `0255d59` located all 6 impacts (3 racket hits and 3 bounces) in 2 calls. Mean absolute error against the published markers was 2.67 ms (median 2 ms, maximum 5 ms). Tool time was 0.39 s, wall time 17.96 s and API-equivalent cost $0.0568. This development clip has no physical ground truth.
+
+[LVBench](https://huggingface.co/datasets/zai-org/LVBench#license) and [Video-MME-v2](https://github.com/MME-Benchmarks/Video-MME-v2#-dataset) restrict use to noncommercial academic research. The results here cover samples, not the full benchmarks.
 
 ### Historical Pi evaluations
 
@@ -117,7 +138,7 @@ These runs compared v3 and v4 before standalone packaging on samples from [Video
 | Tool time per question | 6.21 → 4.74 s | **−23.7%** | [−3.04, −0.21] s |
 | Video-MME-v2 group score | 77.60 → 85.42 | +7.8 points | |
 
-**Sealed blind evaluation.** Correct answers fell from **148 to 145 of 172**. Cost fell **26.8%**, from $19.69 to $14.41. Mean wall time rose from **21.87 to 24.13 s per question**: local tool time fell from 7.03 to 5.37 s, but model time rose from 12.42 to 16.32 s. Only aggregate summaries remain for the sealed v4 runs, so individual answers can't be regraded.
+**Sealed blind evaluation (Dec 20, 2026).** These holdout results are from the sealed `v4-final` run. The holdout was not rerun on `0255d59`. Correct answers fell from **148 to 145 of 172**. Cost fell **26.8%**, from $19.69 to $14.41. Mean wall time rose from **21.87 to 24.13 s per question**: local tool time fell from 7.03 to 5.37 s, but model time rose from 12.42 to 16.32 s. Only aggregate summaries remain for the sealed v4 runs, so individual answers can't be regraded.
 
 | Sample | Correct, v3 → v4 | Comparison or caveat |
 | --- | ---: | --- |
@@ -131,7 +152,7 @@ Both versions totaled 221/256 across validation and blind runs. The protocols an
 
 ### Tool footprint
 
-Standalone `video_read` parameters occupy **1,885 bytes / 467 `o200k_base` tokens**. The full Codex function (`strict: null`) occupies **2,934 bytes / 704 tokens**. The Pi v3 → v4 comparison combined `video_read` and `listen`: 2,057 → 1,120 tokens for the tool definitions and 6,697 → 3,001 bytes for parameter JSON.
+At `0255d59`, standalone `video_read` parameters occupy **1,897 bytes / 471 `o200k_base` tokens**. The full Codex function (`strict: null`) occupies **3,069 bytes / 749 tokens**, 37.5% fewer tokens than v3's 1,199. The Pi v3 → v4 comparison combined `video_read` and `listen`: 2,057 → 1,120 tokens for the tool definitions and 6,697 → 3,001 bytes for parameter JSON.
 
 ### Local processing
 

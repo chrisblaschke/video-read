@@ -595,7 +595,7 @@ test("search returns ranked local OCR and ASR leads with verification guidance",
   writeFileSync(join(cwd, "whisper-cli"), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1)+'.json', JSON.stringify({
     transcription: [{offsets: {from: 0, to: 500}, text: 'Hello Sarah ' + 'x'.repeat(300)}]}))`, { mode: 0o700 });
   const args = { file, mode: "search", kind: "speech", query: "Sarah", start: 2, end: 3, limit: 1 };
-  for (const bad of [{ query: "" }, { query: "a".repeat(201) }, { kind: undefined }, { limit: 13 }]) await assert.rejects(run({ ...args, ...bad }), /Search requires/);
+  for (const bad of [{ query: "" }, { query: " | " }, { query: " | * | " }, { query: "a".repeat(201) }, { kind: undefined }, { limit: 13 }]) await assert.rejects(run({ ...args, ...bad }), /Search requires/);
   const speech = (await run(args)).content[0].text;
   assert.match(speech, /"audioStreams":1/);
   assert.match(speech, /speech discovery leads.*Verify with native video_read/);
