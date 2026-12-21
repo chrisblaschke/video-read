@@ -162,10 +162,18 @@ export function similar(a: string, b: string) {
 	return row[b.length] <= budget;
 }
 
-// Only an explicit pipe changes phrase matching. Empty branches must not
-// become browse requests, but standalone "*" and blank queries still can.
+// Only an explicit pipe changes phrase matching. Empty or punctuation-only
+// branches must not become browse requests, while standalone "*" and blank queries still can.
 function alternatives(query: string) {
-	return query.includes("|") ? [...new Set(query.split("|").map(q => q.trim()).filter(Boolean))] : [query];
+	if (!query.includes("|")) return [query];
+	const seen = new Set<string>(), out: string[] = [];
+	for (const part of query.split("|")) {
+		const key = words(part).join(" ");
+		if (!key || seen.has(key)) continue;
+		seen.add(key);
+		out.push(part.trim());
+	}
+	return out;
 }
 
 function speechHits(segments: Segment[], query: string, limit: number) {
@@ -215,7 +223,6 @@ function speechHits(segments: Segment[], query: string, limit: number) {
 		}
 	}
 	const results = [...best.values()];
-	if (phrases.some(p => !p.length)) results.push(...browse());
 	return pickDistinct(results.sort((a,b) => b.score - a.score || a.start - b.start), limit,
 		(a,b) => a.start < b.end && a.end > b.start);
 }

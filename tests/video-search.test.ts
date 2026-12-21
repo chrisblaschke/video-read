@@ -135,8 +135,10 @@ test("OCR alternatives score whole phrases once per card, deduplicate, then appl
 	assert.equal(warm.cached, true);
 	assert.deepEqual(warm.hits, first.hits.slice(0,2));
 	assert.deepEqual((await search(" | | ")).hits, []);
+	assert.deepEqual((await search(" | * | --- ")).hits, []);
+	assert.deepEqual((await search("Alpha River | * | ---")).hits, [first.hits[0]]);
 	assert.deepEqual((await search("Alpha River Beta Stone")).hits.map(h => [h.pts, h.score]), [[0.5,0.4],[1.5,0.4]]);
-	assert.deepEqual((await search("alphx river | alpha river")).hits, [first.hits[0]]);
+	assert.deepEqual((await search("alphx river | alpha river | ALPHA   RIVER")).hits, [first.hits[0]]);
 	assert.equal(readFileSync(join(dir, "pages"), "utf8"), "1111");
 });
 
@@ -399,6 +401,8 @@ test("ASR alternatives retain the best overlapping phrase, clip snippets and reu
 	assert.deepEqual((await search(query, 1)).hits, [first.hits[0]]);
 	assert.deepEqual((await search("brown | | fox")).hits.map(h => [h.start, h.end]), [[0,0.5],[0.5,1]]);
 	assert.deepEqual((await search(" | | ")).hits, []);
+	assert.deepEqual((await search(" | * | ? ")).hits, []);
+	assert.deepEqual((await search("final | *")).hits.map(h => [h.start, h.end]), [[1.5,2]]);
 	assert.equal(readFileSync(join(dir, "runs"), "utf8"), "1");
 });
 
