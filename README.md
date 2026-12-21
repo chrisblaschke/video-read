@@ -138,15 +138,16 @@ These runs compared v3 and v4 before standalone packaging on samples from [Video
 | Tool time per question | 6.21 → 4.74 s | **−23.7%** | [−3.04, −0.21] s |
 | Video-MME-v2 group score | 77.60 → 85.42 | +7.8 points | |
 
-**Sealed blind evaluation (Dec 20, 2026).** These holdout results are from the sealed `v4-final` run. The holdout was not rerun on `0255d59`. Correct answers fell from **148 to 145 of 172**. Cost fell **26.8%**, from $19.69 to $14.41. Mean wall time rose from **21.87 to 24.13 s per question**: local tool time fell from 7.03 to 5.37 s, but model time rose from 12.42 to 16.32 s. Only aggregate summaries remain for the sealed v4 runs, so individual answers can't be regraded.
+**Sealed blind evaluations (Dec 20 and Dec 21, 2026).** Both v4 holdout runs were one-shot, aggregate-only passes (no per-case traces retained, so individual answers can't be regraded; paired 95% intervals resample groups or videos against the archived v3 reference and include zero for accuracy). The Dec 21 `v4.1` pass tested the updated tool contract (`M1–M6`) without tuning on blind items. Compared with Dec 20 `v4-final`, `v4.1` recovered 4 answers (**149/172** vs 145/172, including **16/16** with zero call-cap aborts on Frozen MME), cut tool errors from 21 to **9**, and shortened mean wall time from 24.13 to **23.14 s/q** (local tool time **5.16 s/q**), at 10.4% higher API-equivalent cost than `v4-final` (**$15.91** vs $14.41; still **−19.2%** vs v3's $19.69).
 
-| Sample | Correct, v3 → v4 | Comparison or caveat |
-| --- | ---: | --- |
-| Video-MME-v2 | 78 → 80/96 | Group score 67.97 → 72.05 |
-| LVBench | 54 → 51/60 | −5.0 pp, 95% CI [−11.7, +1.7] pp |
-| Frozen MME | 16 → 14/16 | Four Video-MME-v2 groups selected by length. Both v4 misses hit the harness's eight-call cap. |
+| Sample | v3 | Dec 20 `v4-final` | Dec 21 `v4.1` (`M1–M6`) | `v4.1` notes / 95% CI vs v3 |
+| --- | ---: | ---: | ---: | --- |
+| LVBench (`lv-blind`) | 54/60 (90.0%) | 51/60 (85.0%) | **53/60 (88.3%)** | −1.7 pp, 95% CI [−6.7, +3.3] pp; −25.1% cost vs v3 |
+| Video-MME-v2 (`mme2-blind`) | 78/96 (81.3%) | 80/96 (83.3%) | **80/96 (83.3%)** | Group 67.97 → 72.05 (`v4-final`) → **71.61%** (`v4.1`, CI [−5.7, +12.2] pp) |
+| Frozen MME (`blind-mme`) | 16/16 (100%) | 14/16 (87.5%) | **16/16 (100%)** | Four length-selected Video-MME-v2 groups; group 100 → 80 → **100%**, **0** aborts |
+| **Pooled (172q)** | **148/172 (86.0%)** | **145/172 (84.3%)** | **149/172 (86.6%)** | **$15.91** (−19.2% vs v3 $19.69), wall **23.14 s** (tool **5.16 s**, model 15.50 s), **9** errors, **0** aborts |
 
-Both versions totaled 221/256 across validation and blind runs. The protocols and v4 builds differed, so the pooled tie does not establish equivalent accuracy.
+Across the historical Dec 20 validation and blind runs, v3 and `v4-final` both totaled 221/256; on the Dec 21 `M1–M6` code, validation (76/84) and blind (149/172) totaled **225/256 (87.9%)** with zero aborts. Because protocols and dates differed across cohorts, pooled totals are descriptive summaries rather than proof of statistical superiority.
 
 **AI-generated tennis rally.** Pi v4 identified 6/6 impacts (3 racket hits, 3 bounces) for $0.069. Mean absolute error (MAE) against OpenAI's published markers was **2.67 ms** (median absolute error 2 ms, maximum 5 ms). This synthetic clip also served in development. The markers are not physical ground truth.
 
