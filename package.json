@@ -1,0 +1,40 @@
+{
+  "name": "video-read",
+  "version": "4.0.0",
+  "description": "Inspect local video with timed frames, audio, storyboards, search and event detection for Pi and TypeScript agents.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chrisblaschke/video-read"
+  },
+  "keywords": [
+    "pi-package",
+    "video",
+    "multimodal",
+    "ffmpeg",
+    "ocr",
+    "whisper"
+  ],
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "files": [
+    "src",
+    "SECURITY.md"
+  ],
+  "exports": {
+    ".": "./src/index.ts",
+    "./extension": "./src/index.ts",
+    "./library": "./src/video-read.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "typecheck": "npx --yes --package=typescript@6.0.3 --package=@types/node@24.19.5 -- node scripts/typecheck.mjs"
+  }
+}
