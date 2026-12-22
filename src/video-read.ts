@@ -290,9 +290,10 @@ export function videoReader() {
 				if (!Number.isInteger(samples) || samples < 4 || samples > 128) throw new VideoError("Choose 4–128 storyboard samples.");
 				if (!sheetsLeft || !allowance) throw new VideoError("Storyboard budget reached for this request.");
 				const maxSheets = Math.min(8, sheetsLeft);
-				charge(1024 + maxSheets * 256);
 				// Leave room for the tile map and metadata before testing encoded sheet sizes.
 				const receiptReserve = Buffer.byteLength(prefix) + 256 + samples * 32;
+				if (allowance - bytes - receiptReserve < 16384) throw new VideoError("Storyboard budget reached for this request.");
+				charge(1024 + maxSheets * 256);
 				const { sheets, totalMoments, totalBytes, layout, sampling } = await generateStoryboard(path, meta,
 					{ start, end, samples, scene: args.scene, maxSheets, maxBytes: allowance - bytes - receiptReserve }, stop);
 				charge(totalBytes);
