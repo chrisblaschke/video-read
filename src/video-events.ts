@@ -80,11 +80,14 @@ const grid = { width: 128, height: 72 };
 export async function briefChanges(path: string, meta: VideoMeta, opts: Range & { limit?: number }, signal?: AbortSignal) {
 	const { start, end } = interval(meta, opts, signal), span = end - start;
 	if (span > maxChangeSpan) throw new VideoError("Choose a picture change window up to one hour");
+	// Without an index, a seek can land between keyframes: start early and drop the extra.
+	const lead = meta.preroll ? Math.min(start, 30) : 0;
 	const rate = Math.min(5, 9000 / span), cells = grid.width * grid.height * 3 / 2;
-	const { stdout } = await runVideoTool("ffmpeg", ["-nostdin", "-threads", "8", ...videoInput, "-ss", ffmpegTime(start), "-t", ffmpegTime(span),
+	const { stdout: decoded } = await runVideoTool("ffmpeg", ["-nostdin", ...videoInput, "-threads", "8", "-ss", ffmpegTime(start - lead), "-t", ffmpegTime(span + lead),
 		"-i", path, "-map", `0:${meta.streamIndex}`, "-vf", `fps=${rate}:start_time=0,scale=${grid.width}:${grid.height}:flags=area,format=yuv420p`,
-		"-f", "rawvideo", "pipe:1"], signal,
-		{ maxBuffer: (Math.ceil(span * rate) + 2) * cells, timeout: 20_000, partial: true, failure: "Cannot compare video frames" });
+		"-frames:v", String(Math.ceil((span + lead) * rate) + 1), "-f", "rawvideo", "pipe:1"], signal,
+		{ maxBuffer: (Math.ceil((span + lead) * rate) + 2) * cells, timeout: 20_000, partial: true, failure: "Cannot compare video frames" });
+	const stdout = decoded.subarray(Math.round(lead * rate) * cells);
 	const count = Math.floor(stdout.length / cells), scores = new Float32Array(count);
 	let rested = performance.now();
 	// Keep the host responsive: this is up to 125 million cells per pass.
@@ -98,6 +101,8 @@ export async function briefChanges(path: string, meta: VideoMeta, opts: Range & 
 		const lag = Math.max(1, Math.round(seconds * rate)), first = lag, last = count - lag;
 		if (last <= first) break;
 		const row = new Uint8Array(cells), usual = new Float32Array(cells), counts = new Uint16Array(cells * 256);
+		// The strongest change at each spot, when it last showed, and the strongest at any other time.
+		const most = new Uint8Array(cells), seen = new Int32Array(cells), other = new Uint8Array(cells);
 		// How far the middle frame stands out from both neighbours, beyond their own difference.
 		function compare(i: number) {
 			const m = i * cells, b = m - lag * cells, e = m + lag * cells;
@@ -109,15 +114,22 @@ export async function briefChanges(path: string, meta: VideoMeta, opts: Range & 
 		}
 		for (let i = first; i < last; i++) {
 			compare(i);
-			for (let c = 0; c < cells; c++) counts[c * 256 + row[c]]++;
+			for (let c = 0; c < cells; c++) {
+				const x = row[c];
+				counts[c * 256 + x]++;
+				if (x <= other[c]) continue;
+				if (i - seen[c] <= lag && most[c]) { seen[c] = i; if (x > most[c]) most[c] = x; }
+				else if (x > most[c]) { other[c] = most[c]; most[c] = x; seen[c] = i; }
+				else other[c] = x;
+			}
 			await rest();
 		}
-		// Leave out about as many frames as one change lasts, so that it can't set its own bar.
-		const rare = Math.max(Math.min(lag, Math.round(1.5 * rate)), Math.floor((last - first) * 0.003));
+		const rare = Math.floor((last - first) * 0.003);
 		for (let c = 0; c < cells; c++) {
 			let x = 255;
 			for (let above = counts[c * 256 + x]; x > 0 && above <= rare; above += counts[c * 256 + x]) x--;
-			usual[c] = 1 / (6 + x);
+			// A change that happens once, however long, does not set its own bar.
+			usual[c] = 1 / (6 + Math.min(x, other[c]));
 		}
 		for (let i = first; i < last; i++) {
 			compare(i);

@@ -126,3 +126,25 @@ test("brief changes find what appears and vanishes, not a lasting change, in sou
   assert.deepEqual((await briefChanges(path, meta, { start: 21, end: 29 })).changes, []);
   await assert.rejects(briefChanges(path, meta, { start: 0 }, AbortSignal.abort()), { name: "AbortError" });
 });
+
+test("one-off changes of up to 7 s, long holds and unindexed starts all work", async t => {
+  const box = (from: number, to: number) => `drawbox=x=40:y=40:w=60:h=30:color=red:t=fill:enable='between(t,${from},${to})'`;
+  const gray = "testsrc2=s=320x180:r=10:d=90,drawbox=color=gray:t=fill";
+  for (const length of [2, 3.5, 5, 7]) {
+    const { path, meta } = await fixture(t, `${gray},${box(40, 40 + length)}`);
+    const { changes } = await briefChanges(path, meta, {});
+    assert.ok(changes.length && changes.every(c => c.time >= 39.9 && c.time <= 40.1 + length), `${length}: ${JSON.stringify(changes)}`);
+  }
+  const { path } = await fixture(t, `${gray},${box(12, 13)}`);
+  const ts = path.replace(".mkv", ".ts");
+  execFileSync("ffmpeg", ["-v", "error", "-i", path, "-c:v", "mpeg2video", "-g", "150", "-sc_threshold", "1000000000", ts]);
+  const early = await briefChanges(ts, await probeVideo(ts), { start: 8, end: 40 });
+  assert.ok(early.changes.length && Math.abs(early.changes[0].time - 12.5) < 0.8, JSON.stringify(early));
+  // A picture held far past the end of the range must not overflow the buffer.
+  const held = path.replace(".mkv", "-held.mkv");
+  execFileSync("ffmpeg", ["-v", "error", "-i", path, "-vf", "select='lt(t,5)+gte(t,89)'", "-fps_mode", "passthrough", "-c:v", "ffv1", held]);
+  assert.deepEqual((await briefChanges(held, await probeVideo(held), { start: 0, end: 10 })).changes, []);
+  const abort = new AbortController(), pending = briefChanges(path, await probeVideo(path), {}, abort.signal);
+  setTimeout(() => abort.abort(new Error("/private/reason")), 30);
+  await assert.rejects(pending, { name: "AbortError", message: "Video read cancelled" });
+});

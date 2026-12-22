@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { probeVideo, readFrames, readSparseJpegs, readThumbnails, runVideoTool, videoPool, videoWorkers } from "../src/video-frames.ts";
+import { readKeyframes, probeVideo, readFrames, readSparseJpegs, readThumbnails, runVideoTool, videoPool, videoWorkers } from "../src/video-frames.ts";
 
 function fixture(t: TestContext, name = "private clip.mkv") {
   const dir = mkdtempSync(join(tmpdir(), "pi-frames-"));
@@ -321,4 +321,11 @@ test("reject playlists and redact decoder errors, including abort reasons", asyn
   controller.abort(new Error(path));
   await assert.rejects(read, { name: "AbortError", message: "Video read cancelled" });
   await assert.rejects(probeVideo(video, controller.signal), { name: "AbortError", message: "Video read cancelled" });
+});
+
+test("keyframe reads keep every keyframe at its own time when there are B-frames", async t => {
+  const path = fixture(t, "bframes.mp4"), times = Array.from({ length: 10 }, (_, i) => i * 3);
+  ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=160x90:r=10:d=30", "-c:v", "mpeg2video", "-bf", "2", "-g", "30", "-sc_threshold", "1000000000", path]);
+  const frames = await readKeyframes(path, await probeVideo(path), times, times.length, 30, { maxEdge: 160 });
+  assert.deepEqual(frames.map(f => +f.timestamp.toFixed(3)), times);
 });

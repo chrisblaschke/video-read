@@ -352,7 +352,8 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 			"-nostdin", "-xerror", ...extra, "-copyts", "-reinit_filter", "0", "-filter_threads", exact ? "1" : "2", ...videoInput,
 			// One dense window decodes alone; sparse runs already share the CPU. 8K frames are 100 MB each.
 			...(exact || meta.width * meta.height > 9e6 ? [] : ["-threads", "8"]),
-			...(keys ? ["-discard:v", "nokey", "-skip_frame", "nokey"] : []), ...(seek ? ["-ss", ffmpegTime(seek)] : []), "-t", ffmpegTime(end - seek + 1), "-i", path,
+			// Not -discard: dropping packets before the decoder shifts keyframe times when there are B-frames.
+			...(keys ? ["-skip_frame", "nokey"] : []), ...(seek ? ["-ss", ffmpegTime(seek)] : []), "-t", ffmpegTime(end - seek + 1), "-i", path,
 			"-map", `0:${meta.streamIndex}`, "-vf", filters.join(","), "-frames:v", String(count),
 			"-fps_mode", "passthrough", "-enc_time_base", meta.timeBase, "-threads", "1",
 			...(rgb ? ["-c:v", "rawvideo", "-pix_fmt", "rgb24"] : jpegEncoder),

@@ -372,7 +372,7 @@ for device, kind, batch in [('cuda', 'float16', 16), ('cuda', 'int8_float16', 2)
             vad_filter=True, without_timestamps=True, word_timestamps=True)
         rows = [[round(float(w.start), 2), round(float(w.end), 2), w.word] for s in segments for w in s.words or []]
         break
-    except RuntimeError:
+    except (RuntimeError, ValueError): # ValueError: this GPU can't do float16.
         model = None
         if device == 'cpu': raise
         if kind != 'float16': reason = 'CUDA failed'
@@ -843,8 +843,12 @@ const rapidSource = `
 import base64, ctypes, json, sys
 import cv2, numpy as np, onnxruntime
 from rapidocr import RapidOCR
+# ONNX Runtime lists CUDA even without a GPU, then reports the failure on stdout.
 cuda = 'CUDAExecutionProvider' in onnxruntime.get_available_providers()
-try: ctypes.CDLL('libcudnn.so.9')
+try:
+    ctypes.CDLL('libcudnn.so.9')
+    count = ctypes.c_int()
+    if ctypes.CDLL('libcuda.so.1').cuInit(0) or ctypes.CDLL('libcuda.so.1').cuDeviceGetCount(ctypes.byref(count)) or not count.value: cuda = False
 except OSError: cuda = False
 cv2.setNumThreads(1)
 engine = RapidOCR(params={'Global.use_cls': False, 'Global.log_level': 'critical', 'Rec.rec_batch_num': 16,
@@ -869,7 +873,7 @@ async function ocrBackends(query: string, signal?: AbortSignal) {
 	const python = process.platform === "linux" || pin ? pythons("rapidocr", pin).find(path => pin || path !== executable("python3")) : undefined;
 	if (python) out.push({ backend: "rapidocr", version: rapidHash, bin: python, args: ["-I", "-c", rapidSource], shards: 3, lines: true, startMs: 2000,
 		// Weights ship in the wheel. Never let a missing file become a download.
-		env: { ...pythonEnv(python), HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9" } });
+		env: { ...pythonEnv(python), HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9", http_proxy: "http://127.0.0.1:9", https_proxy: "http://127.0.0.1:9", NO_PROXY: "", no_proxy: "" } });
 	if (bin) out.push({ backend: "tesseract", version: [statSync(bin).mtimeMs, process.env.VIDEO_READ_TESSERACT_LANG],
 		bin, args: ["stdin", "stdout", "--psm", "11", ...(process.env.VIDEO_READ_TESSERACT_LANG ? ["-l", process.env.VIDEO_READ_TESSERACT_LANG] : [])], shards: 5, lines: false });
 	return out;
@@ -882,7 +886,7 @@ const deepFrames = 384, deepSeeks = 96, deepMs = 8000;
 async function deepen(ocr: Ocr, opts: Search & { meta: VideoMeta; end: number }, cards: Card[], frameMs: number) {
 	const deadline = performance.now() + deepMs - (ocr.startMs ?? 0);
 	const { signal, start = 0, end, meta } = opts, file = resolve(opts.file);
-	const { keys } = await packetScan(file, meta, { start, end }, signal);
+	const { keys } = await packetScan(file, meta, { start, end }, signal).catch(() => { throwIfAborted(signal); return { keys: [] as number[] }; });
 	const count = Math.min(deepFrames, Math.floor(end - start), Math.floor((deadline - performance.now()) / frameMs));
 	if (count < 1) return;
 	const near = (t: number) => cards.some(c => Math.abs(c.pts - t) < 0.5), picked: number[] = [], gaps: number[] = [];
@@ -911,7 +915,7 @@ export async function searchVideoText(opts: Search & { maxCandidates?: number; m
 	if (!backends.length) return { hits: [], indexedFrames: 0, cached: false, backend: "unavailable",
 		unavailable: "Install macOS Command Line Tools for Vision OCR or install tesseract." };
 	const indexes = backends.map(ocr => {
-		const path = (...depth: string[]) => cachePath(opts, ["ocr-v5", "first-playable-video", maxCandidates, ocr.backend, ocr.version, ...depth]);
+		const path = (...depth: string[]) => cachePath(opts, ["ocr-v6", "first-playable-video", maxCandidates, ocr.backend, ocr.version, ...depth]);
 		return { ocr, path: path(), deep: path("deep") };
 	});
 	const valid = (c: Card) => Number.isFinite(c.pts) && typeof c.text === "string";
