@@ -1,6 +1,6 @@
 {
   "name": "video-read",
-  "version": "4.0.0",
+  "version": "4.2.0",
   "description": "Inspect local video with timed frames, audio, storyboards, search and event detection for Pi and TypeScript agents.",
   "type": "module",
   "license": "MIT",
