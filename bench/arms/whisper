@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec "$BENCH_WHISPER_PYTHON" "$(dirname "$(readlink -f "$0")")/whisper.py" "$@"

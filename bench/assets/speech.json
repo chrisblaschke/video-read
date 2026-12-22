@@ -1,0 +1,387 @@
+{
+"price_0": [
+0.0,
+4.45,
+"Next up, the trail lantern. It folds flat and runs on two batteries."
+],
+"price_1": [
+4.65,
+3.31,
+"This is the canvas tote. The handles are stitched twice."
+],
+"price_2": [
+8.16,
+3.67,
+"Here we have the travel kettle. It boils in about four minutes."
+],
+"price_3": [
+12.03,
+3.63,
+"Moving on to the desk fan. Three speeds, and very quiet."
+],
+"price_4": [
+15.86,
+3.22,
+"This one is the picnic blanket, with a waterproof back."
+],
+"price_5": [
+19.28,
+3.1,
+"Now the hand mixer. The bowls are sold separately."
+],
+"price_6": [
+22.58,
+4.36,
+"Here is the reading lamp. The colour on screen looks warmer than it really is."
+],
+"price_7": [
+27.14,
+3.82,
+"Next, the steel bottle. It keeps drinks cold for a full day."
+],
+"price_8": [
+31.16,
+2.78,
+"This is the garden hose, fifteen metres long."
+],
+"price_9": [
+34.14,
+2.54,
+"And the wall clock. It needs one battery."
+],
+"price_10": [
+36.88,
+2.58,
+"Here is the bike pump, with a pressure dial."
+],
+"price_11": [
+39.66,
+2.68,
+"Then the spice rack. It holds twelve jars."
+],
+"price_12": [
+42.54,
+2.71,
+"This one is the door mat, made from old rope."
+],
+"price_13": [
+45.45,
+3.01,
+"Last, the tool box, with a tray that lifts out."
+],
+"price_fix": [
+48.66,
+6.02,
+"Oh, and please ignore the price you see here. That was last year. It is forty-seven dollars now."
+],
+"price_decoy": [
+54.88,
+3.71,
+"People always ask, and yes, the price you see here is right."
+],
+"gauge_0": [
+58.79,
+5.5,
+"Right, let us begin the pressure test. I will call out each reading that we need to log."
+],
+"gauge_1": [
+64.49,
+4.41,
+"The pump is warming up. The numbers will jump around, that is normal."
+],
+"gauge_2": [
+69.1,
+3.36,
+"Check that the outlet is closed before we go on."
+],
+"gauge_3": [
+72.66,
+2.5,
+"We are waiting for the line to settle."
+],
+"gauge_4": [
+75.36,
+3.29,
+"That was a false alarm, nothing to log there."
+],
+"gauge_5": [
+78.85,
+2.67,
+"Good. A little more flow, please."
+],
+"gauge_6": [
+81.72,
+2.78,
+"Almost done. Keep an eye on the seal."
+],
+"gauge_7": [
+84.7,
+3.14,
+"That is everything. You can shut the pump down."
+],
+"gauge_mark": [
+88.04,
+1.41,
+"Mark this one."
+],
+"due_0": [
+89.65,
+2.57,
+"Morning. Shall we go through the open items?"
+],
+"due_1": [
+92.42,
+4.2,
+"Yes, let us start with the supplier list. It is nearly complete."
+],
+"due_2": [
+96.82,
+2.85,
+"I still think the report is due on the nineteenth."
+],
+"due_3": [
+99.87,
+4.02,
+"The samples arrived yesterday, and two of them were damaged."
+],
+"due_4": [
+104.09,
+2.44,
+"I will ask for replacements this afternoon."
+],
+"due_5": [
+106.73,
+4.44,
+"No, I checked the contract. The report is due on the twenty-sixth."
+],
+"due_6": [
+111.37,
+2.6,
+"All right, I will move the review meeting then."
+],
+"due_7": [
+114.17,
+3.61,
+"And please book the small room, the large one is taken."
+],
+"due_8": [
+117.98,
+2.66,
+"The nineteenth is still good for a first draft."
+],
+"lec_0": [
+120.84,
+2.68,
+"Let me give you a moment to read this one."
+],
+"lec_1": [
+123.72,
+3.6,
+"This is the part most people get wrong the first time."
+],
+"lec_2": [
+127.52,
+2.88,
+"Notice how the curve flattens toward the right."
+],
+"lec_3": [
+130.6,
+2.88,
+"We will come back to this idea next week."
+],
+"lec_4": [
+133.68,
+3.63,
+"This will definitely be on the exam, so write it down."
+],
+"lec_5": [
+137.51,
+3.34,
+"Somebody asked about this after the last lecture."
+],
+"lec_6": [
+141.05,
+3.09,
+"The exam is on the ninth, in the main hall."
+],
+"lec_7": [
+144.34,
+3.73,
+"If you only remember one thing from today, make it this."
+],
+"lec_8": [
+148.27,
+3.41,
+"You can find the original paper in the reading list."
+],
+"lec_9": [
+151.88,
+3.17,
+"Think about what happens when the sample is small."
+],
+"lec_10": [
+155.25,
+2.77,
+"There is a worked example in chapter four."
+],
+"lec_11": [
+158.22,
+2.92,
+"I changed this example since last year."
+],
+"lec_12": [
+161.34,
+3.95,
+"Any questions so far? No? Then let us continue."
+],
+"lec_13": [
+165.49,
+3.04,
+"This one is worth a lot of points on the exam."
+],
+"lec_14": [
+168.73,
+2.17,
+"Compare it with the previous slide."
+],
+"lec_15": [
+171.1,
+1.89,
+"The numbers here are rounded."
+],
+"lec_skip": [
+173.19,
+4.11,
+"You can relax about this one. I will not be testing you on it."
+],
+"trip_0": [
+177.5,
+3.01,
+"We started in Madrid, where it rained for two days."
+],
+"trip_1": [
+180.71,
+2.94,
+"The night train to Porto was the best part of the trip."
+],
+"trip_2": [
+183.85,
+3.05,
+"If you listen, you can hear the bells from the old town."
+],
+"trip_3": [
+187.1,
+2.55,
+"In Rome we got lost twice before breakfast."
+],
+"trip_4": [
+189.85,
+3.09,
+"The ferry was late, so we listened to music on the dock."
+],
+"trip_5": [
+193.14,
+2.34,
+"Seville was hot, even in October."
+],
+"trip_6": [
+195.68,
+2.3,
+"We skipped the coast because of the storm."
+],
+"trip_7": [
+198.18,
+2.68,
+"The last stop was a small village near Turin."
+],
+"es_0": [
+201.06,
+4.04,
+"Atención. El tren con destino a Sevilla está situado en la vía dos."
+],
+"es_1": [
+205.3,
+3.59,
+"Señores viajeros, no dejen sus equipajes sin vigilancia."
+],
+"es_2": [
+209.09,
+4.2,
+"El tren procedente de Málaga llegará con diez minutos de retraso."
+],
+"es_3": [
+213.49,
+6.35,
+"Atención, cambio de vía. El tren con destino a Granada saldrá hoy de la vía siete, en lugar de la anunciada."
+],
+"es_4": [
+220.04,
+3.48,
+"El tren con destino a Valencia saldrá de la vía cuatro."
+],
+"es_5": [
+223.72,
+2.85,
+"La cafetería de la estación cierra a las nueve."
+],
+"fr_0": [
+226.77,
+5.38,
+"Welcome back to the building podcast. Today we are taking calls from residents."
+],
+"fr_1": [
+232.35,
+4.65,
+"Our first message is about the parking area. The gate closes at eleven."
+],
+"fr_2": [
+237.2,
+4.9,
+"The front desk number has not changed. It still ends in thirty-one, fifteen."
+],
+"fr_3": [
+242.3,
+2.9,
+"And here is a message from the third floor."
+],
+"fr_4": [
+245.4,
+2.55,
+"Bonjour, c'est Claire, du troisième étage."
+],
+"fr_5": [
+248.15,
+3.42,
+"Le nouveau code de la porte est quarante-sept, quatre-vingt-douze."
+],
+"fr_6": [
+251.77,
+4.12,
+"L'ancien code, seize, vingt-huit, ne marche plus. Merci et à bientôt."
+],
+"fr_7": [
+256.09,
+2.82,
+"Thank you, Claire. That is all for today."
+],
+"mov_a": [
+259.11,
+3.32,
+"Camera audio. This is take three. Room twelve."
+],
+"mov_b0": [
+262.63,
+2.13,
+"This is the commentary track."
+],
+"mov_b1": [
+264.96,
+3.24,
+"Order eighty-six units of this one, please."
+],
+"mov_b2": [
+268.4,
+2.01,
+"We do not need the others."
+]
+}

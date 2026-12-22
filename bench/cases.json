@@ -1,0 +1,1549 @@
+[
+ {
+  "id": "flash_toast",
+  "file": "flash_toast.mp4",
+  "seconds": 1440,
+  "question": "A pop-up in this screen recording briefly says that a build failed. What is that build's ID? Return {\"build\":\"...\"}.",
+  "gold": {
+   "build": "FVY93"
+  },
+  "tol": {},
+  "cues": {
+   "start": 429.5412002772672,
+   "end": 431.1412002772672
+  },
+  "sha256": "c19f14859e3eba82490d089f04a104c5a6a9257cac184ca9b288d3b529b4896e"
+ },
+ {
+  "id": "flash_beacon",
+  "file": "flash_beacon.mp4",
+  "seconds": 1920,
+  "question": "Six numbered machines each have a small status light that is normally green. Some turn amber now and then. One light turns red, once. Which machine is it, and at how many seconds into the video does it turn red (within 5 s)? Return {\"machine\":integer,\"time_s\":number}.",
+  "gold": {
+   "machine": 5,
+   "time_s": 1478.58
+  },
+  "tol": {
+   "time_s": 5
+  },
+  "cues": {
+   "start": 1478.5756568490447,
+   "end": 1481.5756568490447
+  },
+  "sha256": "aab4be086e0b94644f2b0501d151e234fa47534478af87288946a73b62d0b80d"
+ },
+ {
+  "id": "flash_card",
+  "file": "flash_card.mp4",
+  "seconds": 720,
+  "question": "In this montage, one shot lasts less than a second and shows a hand holding a card with a number on it. What is the number? Return {\"number\":integer}.",
+  "gold": {
+   "number": 4557
+  },
+  "tol": {},
+  "cues": {
+   "start": 439.4,
+   "end": 440.2
+  },
+  "sha256": "0e485a0470660f07aae4561042c4e1708bf3be34d4b43735724b43e69bde54ff"
+ },
+ {
+  "id": "tiny_sheet",
+  "file": "tiny_sheet.mp4",
+  "seconds": 360,
+  "question": "What is the invoice number on the row for the vendor \"Falcon Freight\"? Return {\"invoice\":\"...\"}.",
+  "gold": {
+   "invoice": "HDL7J3F"
+  },
+  "tol": {},
+  "cues": {
+   "row": 91
+  },
+  "sha256": "477620731862faa1bc9e41522a0c1ab5b971eedfc49924a0ab65315a312306b4"
+ },
+ {
+  "id": "tiny_footer",
+  "file": "tiny_footer.mp4",
+  "seconds": 540,
+  "question": "A small footer on each admin page shows a revision (\"rev\"). What is the revision on the page titled \"Billing\"? Return {\"rev\":\"...\"}.",
+  "gold": {
+   "rev": "xfvt4vra"
+  },
+  "tol": {},
+  "cues": {
+   "start": 300.18148518119517,
+   "end": 374.4054094096432
+  },
+  "sha256": "cde9e94a8a2df3c34e2414e0fc66801c71ef22750d477419edd30e04ed998be3"
+ },
+ {
+  "id": "tiny_crate",
+  "file": "tiny_crate.mp4",
+  "seconds": 600,
+  "question": "Crates pass by on a conveyor, each with a small white label. What serial is printed on the only yellow crate? Return {\"serial\":\"...\"}.",
+  "gold": {
+   "serial": "YTFJLH4C"
+  },
+  "tol": {},
+  "cues": {
+   "start": 366.2680719772213,
+   "end": 376.2680719772213
+  },
+  "sha256": "ddad195bb315a6be087dc01614a7312edfca793febad8472734f8a8ab4028758"
+ },
+ {
+  "id": "color_bt709",
+  "file": "color_bt709.mp4",
+  "seconds": 12,
+  "question": "Which of these sRGB colours is closest to the paint on the car as a viewer would see it: A #459C68, B #689853, C #769467, D #42712F, E #859243? Return {\"option\":\"A|B|C|D|E\"}.",
+  "gold": {
+   "option": "B"
+  },
+  "tol": {},
+  "cues": {
+   "rgb": [
+    104,
+    152,
+    83
+   ]
+  },
+  "sha256": "e8d4a9b63f1e00bbc7e0dfb8a83f9cda1aa368fff68cf169e518ea56e7a2a10e"
+ },
+ {
+  "id": "color_hdr10",
+  "file": "color_hdr10.mp4",
+  "seconds": 12,
+  "question": "Which of these sRGB colours is closest to the paint on the car as a viewer would see it: A #BB3B39, B #F97168, C #EB7E4B, D #FD6A89, E #DE8379? Return {\"option\":\"A|B|C|D|E\"}.",
+  "gold": {
+   "option": "B"
+  },
+  "tol": {},
+  "cues": {
+   "rgb": [
+    249,
+    113,
+    104
+   ]
+  },
+  "sha256": "6b1e0a58d09b51d00764a913f9bf757025a9d3b7d677af4e7cceddfe85414844"
+ },
+ {
+  "id": "color_hlg",
+  "file": "color_hlg.mp4",
+  "seconds": 12,
+  "question": "Which of these sRGB colours is closest to the paint on the car as a viewer would see it: A #D07BCC, B #7096F5, C #7356AE, D #A58FC9, E #AA89E6? Return {\"option\":\"A|B|C|D|E\"}.",
+  "gold": {
+   "option": "E"
+  },
+  "tol": {},
+  "cues": {
+   "rgb": [
+    170,
+    137,
+    230
+   ]
+  },
+  "sha256": "6d08ed97204ad1a7cf776c21bb8507d3f556c04ad0ffffefdd975eed198a1eca"
+ },
+ {
+  "id": "impact_hall",
+  "file": "impact_hall.mp4",
+  "seconds": 14,
+  "question": "A hammer strikes an anvil in an echoing hall. How many strikes are there, not counting echoes, and at what millisecond does strike number 5 land (within 30 ms)? Return {\"count\":integer,\"ms\":integer}.",
+  "gold": {
+   "count": 13,
+   "ms": 2477
+  },
+  "tol": {
+   "ms": 30
+  },
+  "cues": {
+   "times": [
+    1.2,
+    1.636,
+    1.847,
+    2.079,
+    2.477,
+    2.69,
+    3.907,
+    4.371,
+    4.795,
+    6.107,
+    6.606,
+    7.09,
+    7.439
+   ]
+  },
+  "sha256": "44d343cd9a0169c12ca829288380831a8b9a7c8ed82b9c3fc135a38031253b6a"
+ },
+ {
+  "id": "impact_bounce",
+  "file": "impact_bounce.mp4",
+  "seconds": 9,
+  "question": "A ball is dropped and then caught. How many times does it hit the floor, and at what millisecond is bounce number 8 (within 30 ms)? Return {\"count\":integer,\"ms\":integer}.",
+  "gold": {
+   "count": 11,
+   "ms": 5646
+  },
+  "tol": {
+   "ms": 30
+  },
+  "cues": {
+   "times": [
+    1.3597,
+    2.3597,
+    3.1897,
+    3.8786,
+    4.4504,
+    4.925,
+    5.3189,
+    5.6458,
+    5.9172,
+    6.1424,
+    6.3294
+   ]
+  },
+  "sha256": "5dabb59eeb562deae52a8170a1ce83f0e123ffb8a7607b5856177fb84ac3728f"
+ },
+ {
+  "id": "impact_rally",
+  "file": "impact_rally.mp4",
+  "seconds": 16,
+  "question": "In this table tennis rally, how many times is the ball hit by a paddle (not counting bounces on the table), and at what millisecond is paddle hit number 13 (within 30 ms)? Return {\"count\":integer,\"ms\":integer}.",
+  "gold": {
+   "count": 27,
+   "ms": 7341
+  },
+  "tol": {
+   "ms": 30
+  },
+  "cues": {
+   "hits": [
+    1.0,
+    1.6464746844604368,
+    2.170541763292393,
+    2.7170167866268278,
+    3.0700005393309966,
+    3.708909479062485,
+    4.160589874883408,
+    4.623374656167805,
+    5.151738218355504,
+    5.790406003060317,
+    6.313627017187236,
+    6.772930222587657,
+    7.341236469551109,
+    7.796692785318648,
+    8.263562660477447,
+    8.783876561033527,
+    9.128862848518336,
+    9.528690918635037,
+    10.049230764563317,
+    10.461433079922047,
+    10.885813622632542,
+    11.559525766387612,
+    12.20583939250094,
+    12.554885200799179,
+    12.932783098693731,
+    13.29849021601405,
+    13.968983631707367
+   ],
+   "bounces": [
+    1.4461513794935037,
+    1.9982042449483979,
+    2.509301252427006,
+    2.914619148654608,
+    3.428298033355785,
+    4.01394982351496,
+    4.432853220857117,
+    4.964527365743798,
+    5.550572789340069,
+    6.098282429655601,
+    6.589082165497076,
+    7.132136309874562,
+    7.64537397262744,
+    8.118000052480896,
+    8.565689901139061,
+    9.020153216811277,
+    9.384907547304248,
+    9.876393129240594,
+    10.323934538146329,
+    10.756834409046126,
+    11.273943637105377,
+    11.972044677220339,
+    12.450091311042243,
+    12.769755093208232,
+    13.165861206886458,
+    13.695176037612818
+   ]
+  },
+  "sha256": "1d06254e74a5c88f5f334df767ad800ba4049f25de29da2744e932f8e45fcbbe"
+ },
+ {
+  "id": "say_price",
+  "file": "say_price.mp4",
+  "seconds": 420,
+  "question": "For one product, the presenter says the price on screen is wrong and gives the right one. Which product is it, what price is shown on screen, and what is the right price? Return {\"product\":\"...\",\"shown\":integer,\"correct\":integer}.",
+  "gold": {
+   "product": "Wall clock",
+   "shown": 75,
+   "correct": 47
+  },
+  "tol": {},
+  "cues": {
+   "start": 164
+  },
+  "sha256": "d7be4f86147168acf2d7796911263d358337227bf1aa972b77b0de44a9da760e"
+ },
+ {
+  "id": "say_gauge",
+  "file": "say_gauge.mp4",
+  "seconds": 480,
+  "question": "The speaker calls out \"mark this one\" several times. What number does the gauge show the third time they say it? Return {\"kpa\":integer}.",
+  "gold": {
+   "kpa": 369
+  },
+  "tol": {},
+  "cues": {
+   "marks": [
+    108.0,
+    185.5,
+    285.5,
+    338.0,
+    403.0
+   ]
+  },
+  "sha256": "765b9d5056db3fab29ad9adfe1568869ad57726be709aa09de19af3d98f1f258"
+ },
+ {
+  "id": "say_deadline",
+  "file": "say_deadline.mp4",
+  "seconds": 360,
+  "question": "A man and a woman are on a call. On which day of the month does the man say the report is due, and which day does the wall calendar show while he says it? Return {\"due\":integer,\"calendar\":integer}.",
+  "gold": {
+   "due": 26,
+   "calendar": 13
+  },
+  "tol": {},
+  "cues": {
+   "start": 180
+  },
+  "sha256": "b60b4ce94430cd0c95371993d465e06163de756ae393bee58e473eb6c6aac912"
+ },
+ {
+  "id": "count_hoop",
+  "file": "count_hoop.mp4",
+  "seconds": 56,
+  "question": "A player keeps shooting at a basketball hoop. How many shots go in, and how many are taken in total? Return {\"made\":integer,\"taken\":integer}.",
+  "gold": {
+   "made": 16,
+   "taken": 25
+  },
+  "tol": {},
+  "cues": {
+   "shots": [
+    [
+     1.0,
+     true,
+     "short"
+    ],
+    [
+     2.8541325942523916,
+     false,
+     "long"
+    ],
+    [
+     4.95489480511543,
+     true,
+     "long"
+    ],
+    [
+     6.983562242005613,
+     true,
+     "short"
+    ],
+    [
+     9.120453268585576,
+     true,
+     "rim"
+    ],
+    [
+     11.207421989812074,
+     false,
+     "short"
+    ],
+    [
+     13.459266206930163,
+     false,
+     "short"
+    ],
+    [
+     15.182847711830052,
+     true,
+     "short"
+    ],
+    [
+     16.98166168362484,
+     true,
+     "rim"
+    ],
+    [
+     19.060420869437667,
+     true,
+     "rim"
+    ],
+    [
+     21.113329553664908,
+     true,
+     "long"
+    ],
+    [
+     23.661864106041534,
+     false,
+     "rim"
+    ],
+    [
+     25.792874703591767,
+     false,
+     "long"
+    ],
+    [
+     28.263074020702923,
+     true,
+     "short"
+    ],
+    [
+     30.83720369946331,
+     true,
+     "rim"
+    ],
+    [
+     33.39786248788535,
+     true,
+     "long"
+    ],
+    [
+     35.57876899706356,
+     true,
+     "rim"
+    ],
+    [
+     38.04653230720346,
+     true,
+     "long"
+    ],
+    [
+     40.386644152532455,
+     true,
+     "rim"
+    ],
+    [
+     42.52627733964747,
+     true,
+     "short"
+    ],
+    [
+     44.41146179344167,
+     false,
+     "long"
+    ],
+    [
+     46.30260429467084,
+     false,
+     "short"
+    ],
+    [
+     48.0308799749993,
+     true,
+     "rim"
+    ],
+    [
+     50.091929393581815,
+     false,
+     "long"
+    ],
+    [
+     52.35779376566381,
+     false,
+     "long"
+    ]
+   ]
+  },
+  "sha256": "2cbcd5297ca5f0d6a9acb3d0c23e0a2fd84074a74f391caa31f12397855b4123"
+ },
+ {
+  "id": "count_jacks",
+  "file": "count_jacks.mp4",
+  "seconds": 50,
+  "question": "Someone does jumping jacks. Some repetitions stop halfway, with the arms only reaching shoulder height. How many full repetitions are there, with the hands going all the way overhead? Return {\"full\":integer}.",
+  "gold": {
+   "full": 26
+  },
+  "tol": {},
+  "cues": {
+   "reps": [
+    [
+     1.5,
+     2.9145224225559128,
+     true
+    ],
+    [
+     2.9645224225559126,
+     3.858643647756928,
+     true
+    ],
+    [
+     3.908643647756928,
+     5.195751402401102,
+     true
+    ],
+    [
+     5.245751402401102,
+     6.719977668425098,
+     true
+    ],
+    [
+     9.060153317869087,
+     10.238014768842405,
+     true
+    ],
+    [
+     10.288014768842405,
+     11.15558082362798,
+     true
+    ],
+    [
+     11.20558082362798,
+     12.151862414855808,
+     true
+    ],
+    [
+     12.201862414855807,
+     13.092862398549109,
+     false
+    ],
+    [
+     13.142862398549108,
+     14.619511517326627,
+     true
+    ],
+    [
+     16.07741281144874,
+     17.487801876137212,
+     true
+    ],
+    [
+     17.537801876137213,
+     18.494968129058588,
+     true
+    ],
+    [
+     18.54496812905859,
+     19.910554602993585,
+     true
+    ],
+    [
+     19.960554602993586,
+     21.20718249847711,
+     true
+    ],
+    [
+     21.25718249847711,
+     22.49105019021733,
+     true
+    ],
+    [
+     22.54105019021733,
+     23.63686256347172,
+     true
+    ],
+    [
+     23.68686256347172,
+     25.12553299383481,
+     false
+    ],
+    [
+     25.17553299383481,
+     26.63289164061974,
+     true
+    ],
+    [
+     26.68289164061974,
+     28.133396373691635,
+     true
+    ],
+    [
+     28.183396373691632,
+     29.365734270368833,
+     true
+    ],
+    [
+     29.41573427036883,
+     30.778817569033823,
+     true
+    ],
+    [
+     30.828817569033824,
+     32.11128318788241,
+     true
+    ],
+    [
+     32.16128318788241,
+     33.48188695573661,
+     false
+    ],
+    [
+     33.53188695573661,
+     34.53325946971386,
+     true
+    ],
+    [
+     34.58325946971386,
+     35.98421795499426,
+     true
+    ],
+    [
+     36.034217954994254,
+     37.40633492968769,
+     true
+    ],
+    [
+     37.45633492968769,
+     38.91683600315616,
+     true
+    ],
+    [
+     41.099868596879695,
+     42.19199207952186,
+     true
+    ],
+    [
+     42.24199207952186,
+     43.15524263921887,
+     true
+    ],
+    [
+     45.635277857001014,
+     46.74583290362256,
+     true
+    ]
+   ]
+  },
+  "sha256": "3a0451da092666108eda0c570071fe3de3e5f31c0fa29cd498e6b7a7d83835a7"
+ },
+ {
+  "id": "count_sorter",
+  "file": "count_sorter.mp4",
+  "seconds": 150,
+  "question": "A robot arm drops boxes into a blue bin or a red bin. How many boxes go into each? Return {\"blue\":integer,\"red\":integer}.",
+  "gold": {
+   "blue": 18,
+   "red": 9
+  },
+  "tol": {},
+  "cues": {
+   "moves": [
+    [
+     2.0,
+     6.867537596052541,
+     false,
+     "#3e6d9c"
+    ],
+    [
+     7.840777515912811,
+     12.465458838940037,
+     true,
+     "#5b7f4d"
+    ],
+    [
+     14.57668724591272,
+     18.905525742691722,
+     false,
+     "#8a5a33"
+    ],
+    [
+     20.13060084314295,
+     24.230285773064324,
+     true,
+     "#8a5a33"
+    ],
+    [
+     24.692132917869223,
+     28.449914140180876,
+     false,
+     "#3e6d9c"
+    ],
+    [
+     29.492789792586336,
+     34.287872363296394,
+     true,
+     "#5b7f4d"
+    ],
+    [
+     34.60125766453196,
+     38.70227860732302,
+     true,
+     "#5b7f4d"
+    ],
+    [
+     39.35695576114841,
+     42.80511141617301,
+     false,
+     "#3e6d9c"
+    ],
+    [
+     44.98317893584709,
+     48.989695261650496,
+     true,
+     "#3e6d9c"
+    ],
+    [
+     49.964198990876085,
+     53.21365981032766,
+     true,
+     "#3e6d9c"
+    ],
+    [
+     54.32250036996615,
+     58.862693935182705,
+     false,
+     "#3e6d9c"
+    ],
+    [
+     59.93032997915542,
+     64.87590221812063,
+     true,
+     "#5b7f4d"
+    ],
+    [
+     66.73192786784301,
+     70.03124537184222,
+     false,
+     "#5b7f4d"
+    ],
+    [
+     71.44059053165817,
+     76.3271812862953,
+     true,
+     "#5b7f4d"
+    ],
+    [
+     77.1113393282893,
+     80.84413782131557,
+     true,
+     "#8a5a33"
+    ],
+    [
+     81.23652894001584,
+     84.95603917468424,
+     true,
+     "#5b7f4d"
+    ],
+    [
+     85.51472343799867,
+     89.83500027416702,
+     false,
+     "#3e6d9c"
+    ],
+    [
+     90.73403170874677,
+     95.66509179876637,
+     false,
+     "#3e6d9c"
+    ],
+    [
+     96.51865189315775,
+     100.99832142210306,
+     true,
+     "#8a5a33"
+    ],
+    [
+     101.86413503910146,
+     105.58261398988589,
+     true,
+     "#8a5a33"
+    ],
+    [
+     107.68794990780786,
+     112.67067438671536,
+     true,
+     "#8a5a33"
+    ],
+    [
+     113.19920758992656,
+     118.00990830168317,
+     true,
+     "#5b7f4d"
+    ],
+    [
+     118.66886542859868,
+     123.05200787279281,
+     true,
+     "#8a5a33"
+    ],
+    [
+     124.17459208582065,
+     128.74228553311406,
+     false,
+     "#3e6d9c"
+    ],
+    [
+     129.06008323268722,
+     133.85095038756174,
+     true,
+     "#8a5a33"
+    ],
+    [
+     135.62417549120937,
+     138.9863769416688,
+     true,
+     "#5b7f4d"
+    ],
+    [
+     139.4742621387335,
+     143.77510460667744,
+     true,
+     "#5b7f4d"
+    ]
+   ]
+  },
+  "sha256": "f8e079b03461348429b1d36cea41ad4f081fb2c60e40bc490f836adf7211fc2b"
+ },
+ {
+  "id": "order_porch",
+  "file": "order_porch.mp4",
+  "seconds": 600,
+  "question": "Porch camera. Put these in the order they first happen: A a black cat walks past, B a parcel appears on the porch, C the lamp switches on, D a red car pulls up, E the gate opens. Return {\"order\":\"five letters\"}.",
+  "gold": {
+   "order": "EDCAB"
+  },
+  "tol": {},
+  "cues": {
+   "gate": 41.062014511283074,
+   "car": 42.662014511283076,
+   "lamp": 209.32319721157677,
+   "cat": 347.92469902345846,
+   "parcel": 477.63775690369124
+  },
+  "sha256": "bde216cfc39f76191f3b528b235f5cf7b6544787361703b2ffa50d4776edc7dd"
+ },
+ {
+  "id": "order_lamps",
+  "file": "order_lamps.mp4",
+  "seconds": 30,
+  "question": "Six lamps. At one point all six come on one after another within about a second. In what order do they come on? Return {\"order\":\"six letters\"}.",
+  "gold": {
+   "order": "EABFDC"
+  },
+  "tol": {},
+  "cues": {
+   "on": {
+    "4": 20.080300176391763,
+    "0": 20.220300176391763,
+    "1": 20.280300176391762,
+    "5": 20.34030017639176,
+    "3": 20.40030017639176,
+    "2": 20.46030017639176
+   }
+  },
+  "sha256": "d85cfa84df5ebb044b1c3225785617d3eebef837905d273dc499774c3076f051"
+ },
+ {
+  "id": "order_kitchen",
+  "file": "order_kitchen.mp4",
+  "seconds": 900,
+  "question": "Kitchen camera. Put these in the order they first happen: A the kettle starts to whistle, B the doorbell rings, C a phone rings, D the ceiling light goes off, E the blue cup falls. Return {\"order\":\"five letters\"}.",
+  "gold": {
+   "order": "CEDBA"
+  },
+  "tol": {},
+  "cues": {
+   "phone": 65.45033915802965,
+   "cup": 240.46234023377275,
+   "light": 442.23969861350406,
+   "kettle": 583.0572549558093,
+   "bell": 443.63969861350404
+  },
+  "sha256": "9f66570c92db2b4efb7c1b0cdbb1dcd26548825be92d898140734e39e196c808"
+ },
+ {
+  "id": "sync_late",
+  "file": "sync_late.mp4",
+  "seconds": 20,
+  "question": "A clapperboard closes several times, and its clap is out of sync with the picture by a constant amount. By how many milliseconds? Give a positive number if the sound comes after the picture and a negative number if it comes before (within 25 ms). Return {\"offset_ms\":integer}.",
+  "gold": {
+   "offset_ms": 132
+  },
+  "tol": {
+   "offset_ms": 25
+  },
+  "cues": {
+   "times": [
+    1.4,
+    5.6,
+    7.88,
+    10.36,
+    13.6
+   ]
+  },
+  "sha256": "f0e36b5e62d7a40a9df45d52d6003e15746627ca1ee3c48263363986a74963ad"
+ },
+ {
+  "id": "sync_early",
+  "file": "sync_early.mp4",
+  "seconds": 20,
+  "question": "A clapperboard closes several times, and its clap is out of sync with the picture by a constant amount. By how many milliseconds? Give a positive number if the sound comes after the picture and a negative number if it comes before (within 25 ms). Return {\"offset_ms\":integer}.",
+  "gold": {
+   "offset_ms": -94
+  },
+  "tol": {
+   "offset_ms": 25
+  },
+  "cues": {
+   "times": [
+    2.54,
+    5.26,
+    7.48,
+    12.26,
+    16.22
+   ]
+  },
+  "sha256": "19f3f53b659ea531ab3efa186931456572c5e7506d1abdb49310efbb74639e11"
+ },
+ {
+  "id": "sync_track",
+  "file": "sync_track.mkv",
+  "seconds": 20,
+  "question": "A clapperboard closes several times, and its clap is out of sync with the picture by a constant amount. By how many milliseconds? Give a positive number if the sound comes after the picture and a negative number if it comes before (within 25 ms). Return {\"offset_ms\":integer}.",
+  "gold": {
+   "offset_ms": 187
+  },
+  "tol": {
+   "offset_ms": 25
+  },
+  "cues": {
+   "times": [
+    1.48,
+    3.9,
+    7.02,
+    9.56,
+    13.46
+   ]
+  },
+  "sha256": "70c479a89cce0e521fbad81d5405f7f2e4bf6579c80df91ea8476f3579359d7c"
+ },
+ {
+  "id": "long_dock",
+  "file": "long_dock.mp4",
+  "seconds": 3600,
+  "question": "Loading dock cameras. What is the licence plate of the sixth truck to use Dock 2 in this recording? Return {\"plate\":\"...\"}.",
+  "gold": {
+   "plate": "WCV 331"
+  },
+  "tol": {},
+  "cues": {
+   "visits": [
+    [
+     189.0313373376455,
+     345.8737296292785,
+     1,
+     "EAU 669"
+    ],
+    [
+     461.4227940009987,
+     628.5424596541025,
+     1,
+     "6HJ 406"
+    ],
+    [
+     754.9584416107342,
+     1051.4163952776391,
+     1,
+     "CTX 910"
+    ],
+    [
+     1186.3495855559577,
+     1417.4889792446702,
+     1,
+     "94J 286"
+    ],
+    [
+     1515.8426043457496,
+     1793.955009135367,
+     1,
+     "CCW 916"
+    ],
+    [
+     1951.7872733535835,
+     2095.2567155451325,
+     1,
+     "WCV 331"
+    ],
+    [
+     2194.425388573408,
+     2327.130855268303,
+     1,
+     "L4K 596"
+    ],
+    [
+     2391.6362134499577,
+     2703.112349699253,
+     1,
+     "EKH 519"
+    ],
+    [
+     2771.74549656374,
+     2932.342817186167,
+     1,
+     "7KU 971"
+    ],
+    [
+     3051.156793422989,
+     3322.428029676174,
+     1,
+     "FW3 255"
+    ],
+    [
+     3395.8281946968123,
+     3576.7742589150425,
+     1,
+     "4RR 937"
+    ]
+   ]
+  },
+  "sha256": "980a4e6877c2b52af31bb6b435170d98f8e0a754ff45220786d00cf606bbd350"
+ },
+ {
+  "id": "long_lecture",
+  "file": "long_lecture.mp4",
+  "seconds": 2700,
+  "question": "The lecturer says one slide will not be tested. What are that slide's title and page number? Return {\"title\":\"...\",\"page\":integer}.",
+  "gold": {
+   "title": "Null models III",
+   "page": 48
+  },
+  "tol": {},
+  "cues": {
+   "start": 2313.784452198158,
+   "end": 2337.542825272936
+  },
+  "sha256": "01c7bff9bd44f03fd07379910d8dd85dca00a4f74a7173e2fac5c4b9ada281e8"
+ },
+ {
+  "id": "long_match",
+  "file": "long_match.mp4",
+  "seconds": 1800,
+  "question": "What is the score when the home team takes its third timeout? Return {\"home\":integer,\"away\":integer}.",
+  "gold": {
+   "home": 9,
+   "away": 4
+  },
+  "tol": {},
+  "cues": {
+   "start": 620.9733649578665,
+   "timeouts": [
+    [
+     118.11884080249696,
+     0
+    ],
+    [
+     415.0645477411334,
+     0
+    ],
+    [
+     620.9733649578665,
+     0
+    ],
+    [
+     914.3369360890226,
+     1
+    ],
+    [
+     1097.8851034787547,
+     0
+    ],
+    [
+     1309.2501879334757,
+     1
+    ],
+    [
+     1533.3604449849922,
+     1
+    ]
+   ]
+  },
+  "sha256": "efe2feb640592e70bf9f38fd77c80bf41a333eb9ef7fb6bec183ad275f8c2c2c"
+ },
+ {
+  "id": "absent_bike",
+  "file": "absent_bike.mp4",
+  "seconds": 480,
+  "question": "Does anyone ride a bicycle past this camera? A kick scooter does not count. If so, at how many seconds do they first appear (within 3 s)? Return {\"present\":boolean,\"time_s\":number or null}, with null if it never happens.",
+  "gold": {
+   "present": false,
+   "time_s": null
+  },
+  "tol": {
+   "time_s": 3
+  },
+  "cues": {
+   "passes": [
+    [
+     1.8828035874099736,
+     "van",
+     "#ad1457",
+     -1
+    ],
+    [
+     21.321443271061113,
+     "scooter",
+     "#1a237e",
+     -1
+    ],
+    [
+     34.40855285041507,
+     "pram",
+     "#5d4037",
+     -1
+    ],
+    [
+     49.36978013411009,
+     "pram",
+     "#5d4037",
+     1
+    ],
+    [
+     71.24795774080457,
+     "scooter",
+     "#5d4037",
+     -1
+    ],
+    [
+     89.66864894852505,
+     "van",
+     "#1a237e",
+     1
+    ],
+    [
+     109.86843054083522,
+     "scooter",
+     "#00695c",
+     -1
+    ],
+    [
+     127.02397645454323,
+     "walk",
+     "#5d4037",
+     -1
+    ],
+    [
+     146.43131951385905,
+     "walk",
+     "#00695c",
+     -1
+    ],
+    [
+     160.20888050512158,
+     "umbrella",
+     "#5d4037",
+     -1
+    ],
+    [
+     174.41756266467692,
+     "scooter",
+     "#00695c",
+     -1
+    ],
+    [
+     195.14467160683887,
+     "scooter",
+     "#ad1457",
+     -1
+    ],
+    [
+     211.79165240163766,
+     "walk",
+     "#1a237e",
+     -1
+    ],
+    [
+     227.77821870288903,
+     "van",
+     "#ad1457",
+     -1
+    ],
+    [
+     240.91113413420547,
+     "scooter",
+     "#5d4037",
+     1
+    ],
+    [
+     256.84981429163804,
+     "van",
+     "#ad1457",
+     1
+    ],
+    [
+     272.1861161219549,
+     "pram",
+     "#00695c",
+     1
+    ],
+    [
+     304.4665611783373,
+     "scooter",
+     "#00695c",
+     1
+    ],
+    [
+     316.67647574581594,
+     "van",
+     "#5d4037",
+     -1
+    ],
+    [
+     331.7198169082658,
+     "umbrella",
+     "#00695c",
+     -1
+    ],
+    [
+     353.94733182834335,
+     "scooter",
+     "#00695c",
+     1
+    ],
+    [
+     368.00399532679404,
+     "walk",
+     "#00695c",
+     -1
+    ],
+    [
+     381.8114964553395,
+     "scooter",
+     "#ad1457",
+     1
+    ],
+    [
+     397.311052389261,
+     "umbrella",
+     "#ad1457",
+     1
+    ],
+    [
+     417.40852040493724,
+     "walk",
+     "#00695c",
+     1
+    ],
+    [
+     451.3209809048051,
+     "scooter",
+     "#ad1457",
+     -1
+    ]
+   ]
+  },
+  "sha256": "3560028878edd08e02f657079f0d124828316f0f6c3533cb115795f33d0ee0cb"
+ },
+ {
+  "id": "present_bike",
+  "file": "present_bike.mp4",
+  "seconds": 480,
+  "question": "Does anyone ride a bicycle past this camera? A kick scooter does not count. If so, at how many seconds do they first appear (within 3 s)? Return {\"present\":boolean,\"time_s\":number or null}, with null if it never happens.",
+  "gold": {
+   "present": true,
+   "time_s": 375.69
+  },
+  "tol": {
+   "time_s": 3
+  },
+  "cues": {
+   "passes": [
+    [
+     2.068264287346543,
+     "van",
+     "#00695c",
+     -1
+    ],
+    [
+     26.33171048542973,
+     "walk",
+     "#1a237e",
+     1
+    ],
+    [
+     39.67126521341748,
+     "pram",
+     "#ad1457",
+     -1
+    ],
+    [
+     53.336153116009626,
+     "walk",
+     "#ad1457",
+     1
+    ],
+    [
+     72.89589684164177,
+     "scooter",
+     "#00695c",
+     1
+    ],
+    [
+     87.06544277636701,
+     "pram",
+     "#ad1457",
+     1
+    ],
+    [
+     122.7087181764536,
+     "van",
+     "#ad1457",
+     -1
+    ],
+    [
+     139.12040807887743,
+     "umbrella",
+     "#00695c",
+     -1
+    ],
+    [
+     152.73852155360302,
+     "umbrella",
+     "#1a237e",
+     1
+    ],
+    [
+     164.9920823342376,
+     "walk",
+     "#00695c",
+     1
+    ],
+    [
+     189.5525636299426,
+     "scooter",
+     "#ad1457",
+     1
+    ],
+    [
+     204.01299720087795,
+     "walk",
+     "#00695c",
+     -1
+    ],
+    [
+     225.13120894287522,
+     "walk",
+     "#ad1457",
+     1
+    ],
+    [
+     238.16598788877693,
+     "van",
+     "#ad1457",
+     1
+    ],
+    [
+     256.2644980292269,
+     "scooter",
+     "#5d4037",
+     1
+    ],
+    [
+     269.78620296041527,
+     "pram",
+     "#5d4037",
+     1
+    ],
+    [
+     284.7948092284287,
+     "scooter",
+     "#5d4037",
+     -1
+    ],
+    [
+     296.8320460024473,
+     "van",
+     "#1a237e",
+     -1
+    ],
+    [
+     309.436256968753,
+     "walk",
+     "#ad1457",
+     -1
+    ],
+    [
+     323.8034436664674,
+     "pram",
+     "#1a237e",
+     -1
+    ],
+    [
+     349.12668260087236,
+     "scooter",
+     "#5d4037",
+     1
+    ],
+    [
+     371.4235286116105,
+     "pram",
+     "#ad1457",
+     -1
+    ],
+    [
+     396.2978038018239,
+     "van",
+     "#ad1457",
+     -1
+    ],
+    [
+     411.090038147489,
+     "pram",
+     "#1a237e",
+     -1
+    ],
+    [
+     434.24613443589624,
+     "walk",
+     "#00695c",
+     -1
+    ],
+    [
+     452.6096831769799,
+     "pram",
+     "#1a237e",
+     -1
+    ],
+    [
+     375.4872973844292,
+     "bike",
+     "#e65100",
+     1
+    ]
+   ]
+  },
+  "sha256": "b9326dd9683e5c881308eefc6ee312283742991ab250ab0659944885f0481ac0"
+ },
+ {
+  "id": "absent_word",
+  "file": "absent_word.mp4",
+  "seconds": 360,
+  "question": "Does the narrator ever say the word \"Lisbon\" out loud? If so, at how many seconds (within 3 s)? Return {\"spoken\":boolean,\"time_s\":number or null}, with null if it is never said.",
+  "gold": {
+   "spoken": false,
+   "time_s": null
+  },
+  "tol": {
+   "time_s": 3
+  },
+  "cues": {
+   "captions": [
+    "Madrid",
+    "Porto",
+    "Lisbon",
+    "Rome",
+    "Lisbon",
+    "Seville",
+    "Coast road",
+    "Turin"
+   ]
+  },
+  "sha256": "028eeaf06f6b6dcea3eefd8cf11c29e571955ccecbafc01c23fc51449f922b77"
+ },
+ {
+  "id": "lang_es",
+  "file": "lang_es.mp4",
+  "seconds": 240,
+  "question": "A Spanish station announcement changes the platform (vía) of the train to Granada. Which platform does it leave from now, and what departure time does the board show for it? Return {\"platform\":integer,\"departure\":\"HH:MM\"}.",
+  "gold": {
+   "platform": 7,
+   "departure": "14:55"
+  },
+  "tol": {},
+  "cues": {},
+  "sha256": "f2c8d00e02287cf5e5dd4ed25d7b84310115b76ccddf1b7ec5b71829bf6f91f0"
+ },
+ {
+  "id": "lang_ja",
+  "file": "lang_ja.mp4",
+  "seconds": 240,
+  "question": "The video passes shops with Japanese signs. According to its sign, what time does the bakery close on Wednesdays? Return {\"closes\":\"HH:MM\"}.",
+  "gold": {
+   "closes": "14:45"
+  },
+  "tol": {},
+  "cues": {
+   "order": [
+    1,
+    3,
+    0,
+    2
+   ]
+  },
+  "sha256": "d5cd1fb0e4cac3ff2fee69e18f0583163085409fcb56cd462923b9cd5e00f322"
+ },
+ {
+  "id": "lang_fr",
+  "file": "lang_fr.mp4",
+  "seconds": 240,
+  "question": "In this podcast a French-speaking caller gives a new door code. What is the new code, as four digits? Return {\"code\":\"0000\"}.",
+  "gold": {
+   "code": "4792"
+  },
+  "tol": {},
+  "cues": {},
+  "sha256": "7c882289faa9e80349f740b84e12b72b20448aeed038331ddf51ee51f5326cbf"
+ },
+ {
+  "id": "box_ts",
+  "file": "box_ts.ts",
+  "seconds": 40,
+  "question": "A code on screen changes every few seconds. Which code is showing when the single beep sounds? Return {\"code\":\"...\"}.",
+  "gold": {
+   "code": "DYD6LP"
+  },
+  "tol": {},
+  "cues": {
+   "beep": 14.191431471096045
+  },
+  "sha256": "a0e04a59b622edac35fc1fc5647bdcba5ba1e97d61833ad08b2eb4a8792fa125"
+ },
+ {
+  "id": "box_gif",
+  "file": "box_gif.gif",
+  "seconds": 16,
+  "question": "What word is typed into the search box, and how many times is the Add button clicked? The button turns dark on each click. Return {\"word\":\"...\",\"clicks\":integer}.",
+  "gold": {
+   "word": "limestone",
+   "clicks": 6
+  },
+  "tol": {},
+  "cues": {
+   "clicks": [
+    7.679569240819539,
+    9.25600095248757,
+    10.36500381930877,
+    11.549681686044817,
+    12.52524270614834,
+    13.478964244750173
+   ]
+  },
+  "sha256": "e0fb3f64912ea99e4ad245fa733107c9e38a846bd0e6f0ce49946e2156fe7f4a"
+ },
+ {
+  "id": "box_mov",
+  "file": "box_mov.mov",
+  "seconds": 45,
+  "question": "This phone clip has two audio tracks. On the second one, a speaker orders a number of units. How many, and which item is written on the board at that moment? Return {\"units\":integer,\"item\":\"...\"}.",
+  "gold": {
+   "units": 86,
+   "item": "Washers"
+  },
+  "tol": {},
+  "cues": {},
+  "sha256": "60d330481bc6f1da86455ba3f595ceb07232328340f93f0b614955b93069a70c"
+ }
+]
