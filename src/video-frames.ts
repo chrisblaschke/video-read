@@ -264,8 +264,8 @@ export function videoClock(meta: VideoMeta) {
 }
 
 // Tone-map in 16-bit RGB after scaling, with filters every FFmpeg build has. Decode to
-// linear light (1/5 = 203 nits, SDR white), convert BT.2020 to BT.709, then keep shadows
-// and midtones and roll highlights off to 1000 nits.
+// linear light (1/5 = 203 nits, SDR white), convert BT.2020 to BT.709, then keep ordinary
+// colors as they are and squeeze only the highlights, up to 1000 nits, into the top fifth.
 function toneMap(hdr: "hlg" | "pq") {
 	const all = (e: string) => `lutrgb=${["r", "g", "b"].map(c => `${c}='${e}'`).join(":")}`;
 	const nits = hdr === "pq"
@@ -273,7 +273,7 @@ function toneMap(hdr: "hlg" | "pq") {
 		: "1000*pow(if(lte(val/65535,0.5),pow(val/65535,2)/3,(exp((val/65535-0.55991073)/0.17883277)+0.28466892)/12),1.2)";
 	return ["format=gbrp16le", all(`65535*min(1,${nits}/1015)`),
 		"colorchannelmixer=1.6605:-0.5876:-0.0728:0:-0.1246:1.1329:-0.0083:0:-0.0182:-0.1006:1.1187",
-		all("st(0,val/13107);st(1,(ld(0)-0.25)/0.75);65535*pow(if(lt(ld(0),0.25),ld(0),0.25+0.75*ld(1)*(1+ld(1)/40.11)/(1+ld(1))),1/2.2)"),
+		all("st(0,val/13107);st(1,(ld(0)-0.8)/0.2);65535*pow(if(lt(ld(0),0.8),ld(0),0.8+0.2*ld(1)*(1+ld(1)/441)/(1+ld(1))),1/2.2)"),
 		"scale=out_color_matrix=bt601"];
 }
 

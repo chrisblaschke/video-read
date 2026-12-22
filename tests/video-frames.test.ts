@@ -219,8 +219,10 @@ test("JPEG and RGB colors are right for tagged BT.709, untagged HD and HDR", asy
     ["1280x720", "yuv420p", [139, 60, 48], "colorspace=bt709", [0, 200, 0]],
     ["1280x720", "yuv420p", [139, 60, 48], "colorspace=unknown", [0, 200, 0]],
     ["640x480", "yuv420p", [81, 90, 240], "colorspace=unknown", [254, 0, 0]],
-    ["640x480", "yuv420p10le", [721, 512, 512], "colorspace=bt2020nc:color_primaries=bt2020:color_trc=arib-std-b67", [208, 208, 208]],
-    ["640x480", "yuv420p10le", [573, 512, 512], "colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084", [207, 207, 207]],
+    ["640x480", "yuv420p10le", [721, 512, 512], "colorspace=bt2020nc:color_primaries=bt2020:color_trc=arib-std-b67", [243, 243, 243]],
+    ["640x480", "yuv420p10le", [573, 512, 512], "colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084", [243, 243, 243]],
+    // An ordinary bright color must not be dimmed to make room for highlights.
+    ["640x480", "yuv420p10le", [463, 481, 553], "colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084", [230, 120, 100]],
   ] as const;
   for (const [size, format, [y, u, v], tags, rgb] of cases) {
     const path = fixture(t), [width, height] = size.split("x").map(Number);
