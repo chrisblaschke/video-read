@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { probeVideo } from "../src/video-frames.ts";
-import { analyzeAudioEvents, analyzePacketStats } from "../src/video-events.ts";
+import { analyzeAudioEvents, analyzePacketStats, briefChanges } from "../src/video-events.ts";
 
 async function fixture(t: TestContext, video: string, input?: Buffer) {
   const dir = mkdtempSync(join(tmpdir(), "pi-events-"));
@@ -112,4 +112,17 @@ test("a brief change in a still scene outranks periodic keyframes", async t => {
   const { highMotionWindows } = await analyzePacketStats(path, meta, { limit: 12, minSpacing: 1 });
   assert.ok(highMotionWindows.some(w => w.start === 37), JSON.stringify(highMotionWindows.map(w => w.start)));
   assert.equal(highMotionWindows.length, 12);
+});
+
+test("brief changes find what appears and vanishes, not a lasting change, in source seconds", async t => {
+  const box = (x: number, when: string) => `drawbox=x=${x}:y=40:w=24:h=12:color=red:t=fill:enable='${when}'`;
+  const { path, meta } = await fixture(t, `testsrc2=s=320x180:r=10:d=40,drawbox=color=gray:t=fill,${box(40, "between(t,20,20.9)")},${box(200, "gte(t,30)")}`);
+  for (const start of [0, 7.3]) {
+    const { changes, scannedTo } = await briefChanges(path, meta, { start });
+    assert.equal(changes.length, 1);
+    assert.ok(changes[0].time >= 20 && changes[0].time <= 21, String(changes[0].time));
+    assert.ok(Math.abs(scannedTo - 40) < 0.3);
+  }
+  assert.deepEqual((await briefChanges(path, meta, { start: 21, end: 29 })).changes, []);
+  await assert.rejects(briefChanges(path, meta, { start: 0 }, AbortSignal.abort()), { name: "AbortError" });
 });

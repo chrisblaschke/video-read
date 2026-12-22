@@ -72,6 +72,73 @@ export async function analyzePacketStats(path: string, meta: VideoMeta,
 	return { timeline, lowMotionWindows, highMotionWindows };
 }
 
+// Moments when part of the picture changes and then changes back: a pop-up, a warning
+// light, a passer-by, a single odd shot. Packet sizes rarely show these. Compare small
+// frames with those 1-8 s before and after, against how often each spot does that anyway.
+export const maxChangeSpan = 3600;
+const grid = { width: 128, height: 72 };
+export async function briefChanges(path: string, meta: VideoMeta, opts: Range & { limit?: number }, signal?: AbortSignal) {
+	const { start, end } = interval(meta, opts, signal), span = end - start;
+	if (span > maxChangeSpan) throw new VideoError("Choose a picture change window up to one hour");
+	const rate = Math.min(5, 9000 / span), cells = grid.width * grid.height * 3 / 2;
+	const { stdout } = await runVideoTool("ffmpeg", ["-nostdin", "-threads", "8", ...videoInput, "-ss", ffmpegTime(start), "-t", ffmpegTime(span),
+		"-i", path, "-map", `0:${meta.streamIndex}`, "-vf", `fps=${rate}:start_time=0,scale=${grid.width}:${grid.height}:flags=area,format=yuv420p`,
+		"-f", "rawvideo", "pipe:1"], signal,
+		{ maxBuffer: (Math.ceil(span * rate) + 2) * cells, timeout: 20_000, partial: true, failure: "Cannot compare video frames" });
+	const count = Math.floor(stdout.length / cells), scores = new Float32Array(count);
+	let rested = performance.now();
+	// Keep the host responsive: this is up to 125 million cells per pass.
+	async function rest() {
+		if (performance.now() - rested < 15) return;
+		await new Promise(resolve => setImmediate(resolve));
+		signal?.throwIfAborted();
+		rested = performance.now();
+	}
+	for (const seconds of [1, 2, 4, 8]) {
+		const lag = Math.max(1, Math.round(seconds * rate)), first = lag, last = count - lag;
+		if (last <= first) break;
+		const row = new Uint8Array(cells), usual = new Float32Array(cells), counts = new Uint16Array(cells * 256);
+		// How far the middle frame stands out from both neighbours, beyond their own difference.
+		function compare(i: number) {
+			const m = i * cells, b = m - lag * cells, e = m + lag * cells;
+			for (let c = 0; c < cells; c++) {
+				const before = stdout[b + c], now = stdout[m + c], after = stdout[e + c];
+				const x = Math.min(Math.abs(now - before), Math.abs(now - after)) - Math.abs(before - after);
+				row[c] = x > 0 ? x : 0;
+			}
+		}
+		for (let i = first; i < last; i++) {
+			compare(i);
+			for (let c = 0; c < cells; c++) counts[c * 256 + row[c]]++;
+			await rest();
+		}
+		// Leave out about as many frames as one change lasts, so that it can't set its own bar.
+		const rare = Math.max(Math.min(lag, Math.round(1.5 * rate)), Math.floor((last - first) * 0.003));
+		for (let c = 0; c < cells; c++) {
+			let x = 255;
+			for (let above = counts[c * 256 + x]; x > 0 && above <= rare; above += counts[c * 256 + x]) x--;
+			usual[c] = 1 / (6 + x);
+		}
+		for (let i = first; i < last; i++) {
+			compare(i);
+			const top = [0, 0, 0, 0]; // Several cells must agree.
+			for (let c = 0; c < cells; c++) {
+				if (!row[c]) continue;
+				const x = row[c] * usual[c];
+				if (x <= top[0]) continue;
+				let k = 0;
+				for (; k < 3 && top[k + 1] < x; k++) top[k] = top[k + 1];
+				top[k] = x;
+			}
+			scores[i] = Math.max(scores[i], (top[0] + top[1] + top[2] + top[3]) / 4);
+			await rest();
+		}
+	}
+	const ranked = Array.from(scores, (score, i) => ({ time: start + i / rate, score })).filter(m => m.score > 1.2).sort((a,b) => b.score - a.score || a.time - b.time);
+	// On a slow decode, report how far it got.
+	return { scannedTo: Math.min(end, start + count / rate), changes: pickDistinct(ranked, opts.limit ?? 10, (a,b) => Math.abs(a.time - b.time) < 3) };
+}
+
 const atMs = (offset: number, ms: number) => (offset * 1000 + ms) / 1000;
 type Onset = { time: number; score: number; flux: number };
 // One millisecond bins. Prefix sums give O(1) window RMS at every possible

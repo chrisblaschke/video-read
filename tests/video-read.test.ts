@@ -610,7 +610,6 @@ test("videoReader routes dense to audio events and scene cuts to storyboard tile
     "-f", "lavfi", "-i", "aevalsrc='sin(4000*PI*t)*(between(t,0.5,0.51)+between(t,0.58,0.59))':s=16000:d=12",
     "-c:a", "pcm_s16le", "-c:v", "ffv1", "-g", "4", file]);
   const read = videoReader();
-  await assert.rejects(read(file, "id", { file, mode: "events", eventKind: "packet", dense: true }), /requires audio events/);
   const stock = await read(file, "id", { file, mode: "events", eventKind: "audio" });
   assert.doesNotMatch(stock.receipt, /dense/);
   assert.match(stock.receipt, /Acoustic onsets \(1\/1,/);

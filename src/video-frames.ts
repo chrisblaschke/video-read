@@ -34,7 +34,7 @@ const decodeFailure = "Cannot decode video frames (requires FFmpeg 6+)";
 export const cancelled = () => new DOMException("Video read cancelled", "AbortError");
 
 export function runVideoTool(tool: "ffprobe" | "ffmpeg", args: string[], signal?: AbortSignal,
-	options: { stdin?: Buffer; maxBuffer?: number; failure?: string; timeout?: number; enough?: (chunk: string) => boolean } = {}) {
+	options: { stdin?: Buffer; maxBuffer?: number; failure?: string; timeout?: number; partial?: boolean; enough?: (chunk: string) => boolean } = {}) {
 	return new Promise<{ stdout: Buffer; stderr: Buffer }>((resolve, reject) => {
 		if (signal?.aborted) return reject(cancelled());
 		const probe = tool === "ffprobe";
@@ -50,6 +50,7 @@ export function runVideoTool(tool: "ffprobe" | "ffmpeg", args: string[], signal?
 			if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
 				return reject(new VideoError(probe ? "Video metadata too large" : "Video frames too large; reduce the interval, fps or maxEdge"));
 			}
+			if (err.killed && options.partial && stdout.length) return resolve({ stdout, stderr });
 			if (err.killed) return reject(new VideoError("Video read timed out; try a shorter interval"));
 			reject(new VideoError(options.failure ?? (probe ? "Cannot probe video; expected MP4/MOV, Matroska/WebM, AVI, MPEG-TS/PS, FLV, WMV/ASF, Ogg or GIF" : decodeFailure)));
 		});
