@@ -45,8 +45,8 @@ export async function compressAudio(audio: { ogg: string; duration: number }, kb
 			if (signal.aborted) return reject(signal.reason);
 			resolve(err ? undefined : data);
 		});
-		// An unavailable encoder can close the pipe before consuming all the FLAC.
-		child.stdin?.on("error", () => resolve(undefined)).end(audio.ogg, "base64");
+		// An abort or unavailable encoder can close the pipe first. Let the exit callback settle it.
+		child.stdin?.on("error", () => {}).end(audio.ogg, "base64");
 	});
 	if (!data) return;
 	// OpusHead is alone on page one. Its pre-skip and the EOS granule are
