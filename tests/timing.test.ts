@@ -37,7 +37,17 @@ test("a window inside a held picture says when that picture appeared", async t =
 	// Slides at 0, 10, 20 s.
 	const file = clip(t, "slides.mkv", ["-f", "lavfi", "-i", "testsrc=s=64x64:r=1/10:d=30", "-fps_mode", "passthrough", "-c:v", "libx264"]);
 	const receipt = async (start: number, end: number) => (await videoReader()(file, "id", { file, start, end, mode: "frames" })).receipt;
-	assert.match(await receipt(5, 6), /No new frame until after this window\. Start at 0 to see/);
-	assert.match(await receipt(12, 21), /"framePTS":\[20\].*No new frame until 20 s\. Start at 10 to see/);
-	assert.doesNotMatch(await receipt(10, 11), /No new frame/);
+	assert.match(await receipt(5, 6), /on screen at 5 s appeared at 0 s/);
+	assert.match(await receipt(12, 21), /"framePTS":\[20\].*on screen at 12 s appeared at 10 s/);
+	assert.doesNotMatch(await receipt(10, 11), /appeared at/);
+});
+
+test("held pictures are found behind B-frames, and never before the start of the recording", async t => {
+	// Slides at 0, 10, … 50 s with forced B-frames: 40 s is stored before 10, 20 and 30 s.
+	const file = clip(t, "bframes.mp4", ["-f", "lavfi", "-i", "testsrc=s=64x64:r=1/10:d=60", "-fps_mode", "passthrough",
+		"-c:v", "libx264", "-bf", "3", "-x264-params", "b-adapt=0:scenecut=0"]);
+	for (const [start, held] of [[15, 10], [25, 20], [35, 30]])
+		assert.match((await videoReader()(file, "id", { file, start, end: start + 1, mode: "frames" })).receipt, new RegExp(`appeared at ${held} s`));
+	const late = clip(t, "late.mkv", ["-f", "lavfi", "-i", "sine=d=8", "-itsoffset", "5", "-f", "lavfi", "-i", "testsrc=s=64x64:r=10:d=2", "-c:v", "libx264"]);
+	assert.doesNotMatch((await videoReader()(late, "id", { file: late, start: 0, end: 1, mode: "frames" })).receipt, /appeared at/);
 });

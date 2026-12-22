@@ -211,7 +211,8 @@ export default function registerVideoRead(pi: VideoReadHost) {
 			stop.throwIfAborted();
 			if (after.path !== clip.path || after.identity !== clip.identity) throw new VideoError("Recording changed during decoding.");
 			if (!result.blocks) return { content: [{ type: "text" as const, text: result.receipt }], details: {} };
-			const { blocks } = result, { stream } = clip;
+			const { stream } = clip, native = hears(ctx.model);
+			let { blocks } = result;
 			let audio = 0, images = 0, bytes = 0;
 			for (const block of blocks) {
 				images += block.frames.length + (block.sheet ? 1 : 0);
@@ -219,10 +220,17 @@ export default function registerVideoRead(pi: VideoReadHost) {
 				if (block.audio) audio++;
 			}
 			let text = result.receipt;
-			const native = hears(ctx.model);
-			if (!native && audio) text += "\n" + await audioText(clip.path, stream, blocks, stop);
+			if (!native && audio) {
+				text += "\n" + await audioText(clip.path, stream, blocks, stop);
+				// Never sent, so don't hold it or count it.
+				bytes -= blocks.reduce((n,b) => n + (b.audio?.ogg.length ?? 0), 0);
+				blocks = blocks.map(b => ({ ...b, audio: undefined }));
+			}
 			stop.throwIfAborted();
-			if (!native && !sees(ctx.model) && images) text += `\nThis model can't view images: ${images} not sent. Use search, events or mode:"audio".`;
+			if (!native && !sees(ctx.model) && images) {
+				text += `\nThis model can't view images: ${images} not sent. Use search, events or mode:"audio".`;
+				images = 0;
+			}
 			else if (native || images) {
 				stage(callKey(callId), { blocks, stream, images, bytes }, ctx.model);
 				text += native ? " If media is absent, report it. Receipt alone is not evidence." :

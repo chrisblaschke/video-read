@@ -24,6 +24,8 @@ export async function audioText(path: string, stream: number, blocks: VideoBlock
 			return `unavailable (${error.message})`;
 		}
 	}
+	const transcribe = (range: { start?: number; end?: number }) => searchVideoSpeech({ file: path, query: "*", stream, signal, ...range });
+	let track: ReturnType<typeof transcribe> | undefined; // Shared by every window, including a failure.
 	// One at a time: every transcription loads its own model.
 	for (const { label, start, end } of windows) {
 		let speechPossible = true;
@@ -39,8 +41,7 @@ export async function audioText(path: string, stream: number, blocks: VideoBlock
 			return `(${times.length}/${events.length}) ${JSON.stringify(times)}; silence ${JSON.stringify(silence.slice(0, 24).map(s => [s.start, s.end]))}`;
 		});
 		const speech = !speechPossible ? "skipped: no sound above -45 dBFS lasts 0.2 s" : await estimate(async () => {
-			const { segments = [], backend, note, unavailable } = await searchVideoSpeech({ file: path, query: "*", stream, signal,
-				...(whole ? {} : { start, end }) });
+			const { segments = [], backend, note, unavailable } = await (whole ? track ??= transcribe({}) : transcribe({ start, end }));
 			if (unavailable) return `unavailable (${unavailable})`;
 			const spoken = segments.filter(s => s.start < end && s.end > start)
 				.map(s => `[${seconds(s.start)},${seconds(s.end)}) ${JSON.stringify(s.text)}`);

@@ -316,7 +316,7 @@ export function videoReader() {
 						{ stream, present: spans, missing: missing(spans, start, end) },
 				});
 				return { block: { frames, audio, label: p.label }, message: (p.label ? p.label + " " : "") + summary +
-					(held !== undefined ? ` No new frame until ${frames.length ? printTime(frames[0].timestamp) + " s" : "after this window"}. Start at ${printTime(held)} to see the picture held here.` :
+					(held !== undefined ? ` The picture on screen at ${start} s appeared at ${printTime(held)} s; start there to see it.` :
 						!frames.length && !audio ? " No samples in this window. Try a wider interval." : "") };
 			}));
 			const blocks = results.map(r => r.block);

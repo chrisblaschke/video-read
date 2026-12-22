@@ -224,11 +224,12 @@ export function printTime(seconds: number, digits = 3) {
 // Slides and screen recordings can hold one picture for minutes. When a window starts
 // inside such a hold, say when that picture appeared instead of looking empty.
 export async function heldSince(path: string, meta: VideoMeta, start: number, signal?: AbortSignal) {
-	const at = ffmpegTime(start + meta.origin);
+	// Packets come in decode order: a later reference frame precedes the B-frames shown before it.
+	const at = start + meta.origin;
 	const { stdout } = await runVideoTool("ffprobe", [...videoInput, "-select_streams", String(meta.streamIndex),
-		"-read_intervals", `${at}%${at}`, "-show_entries", "packet=pts", "-of", "csv=p=0", "-i", path], signal);
-	const { boundary, seconds } = videoClock(meta), first = boundary(start);
-	const earlier = [...stdout.toString().matchAll(/^-?\d+/gm)].map(([pts]) => Number(pts)).filter(pts => pts < first);
+		"-read_intervals", `${ffmpegTime(at)}%${ffmpegTime(at + 120)}`, "-show_entries", "packet=pts", "-of", "csv=p=0", "-i", path], signal);
+	const { boundary, seconds } = videoClock(meta), zero = boundary(0), first = boundary(start);
+	const earlier = [...stdout.toString().matchAll(/^-?\d+/gm)].map(([pts]) => Number(pts)).filter(pts => pts >= zero && pts < first);
 	return earlier.length ? seconds(earlier.reduce((a,b) => Math.max(a,b))) : undefined;
 }
 
