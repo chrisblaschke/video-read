@@ -14,18 +14,22 @@ function interval(meta: VideoMeta, opts: Range, signal?: AbortSignal): Span {
 	return { start, end };
 }
 
-export async function packetBins(path: string, meta: VideoMeta, opts: Range, signal?: AbortSignal) {
+export const packetBins = async (path: string, meta: VideoMeta, opts: Range, signal?: AbortSignal) =>
+	(await packetScan(path, meta, opts, signal)).timeline;
+
+export async function packetScan(path: string, meta: VideoMeta, opts: Range, signal?: AbortSignal) {
 	const { start, end } = interval(meta, opts, signal);
 	// No decode. Scan in demux order, but bucket with presentation ticks (B
 	// frames are out of order). Limit probe output even for pathological files.
 	const { stdout } = await runVideoTool("ffprobe", [...videoInput, "-select_streams", String(meta.streamIndex),
-		"-show_entries", "packet=pts,size", "-of", "csv=p=0", "-i", path], signal,
-		{ maxBuffer: 16 * 1024 * 1024, failure: "Cannot inspect video packets" });
+		"-show_entries", "packet=pts,size,flags", "-of", "csv=p=0", "-i", path], signal,
+		{ maxBuffer: 64 * 1024 * 1024, timeout: 30_000, failure: "Cannot inspect video packets" });
 	const clock = videoClock(meta);
 	const timeline = Array.from({ length: Math.ceil(end - start) }, (_, i) =>
-		({ start: start + i, end: Math.min(end, start + i + 1), bytes: 0, packets: 0 }));
+		({ start: start + i, end: Math.min(end, start + i + 1), bytes: 0, packets: 0, largest: 0 }));
+	const keys: number[] = [];
 	const edges = [...timeline.map(s => clock.boundary(s.start)), clock.boundary(end)];
-	for (const [, stamp, size] of stdout.toString().matchAll(/^(-?\d+),(\d+)/gm)) {
+	for (const [, stamp, size, key] of stdout.toString().matchAll(/^(-?\d+),(\d+)(,K)?/gm)) {
 		const pts = Number(stamp);
 		if (pts < edges[0] || pts >= edges[timeline.length]) continue;
 		// Estimate the bin, then settle boundary ties on integer ticks.
@@ -34,9 +38,11 @@ export async function packetBins(path: string, meta: VideoMeta, opts: Range, sig
 		else if (pts >= edges[i+1]) i++;
 		const bin = timeline[i];
 		bin.bytes += Number(size);
+		bin.largest = Math.max(bin.largest, Number(size));
+		if (key) keys.push(clock.seconds(pts));
 		bin.packets++;
 	}
-	return timeline;
+	return { timeline, keys: keys.sort((a,b) => a - b) };
 }
 
 // Preserve rank order while suppressing nearby or overlapping leads.
@@ -56,9 +62,14 @@ export async function analyzePacketStats(path: string, meta: VideoMeta,
 	const timeline = await packetBins(path, meta, opts, signal);
 	// Missing packets and the fractional last second are not bitrate troughs.
 	const full = timeline.filter(s => s.packets && s.end - s.start >= 1 - 1e-9);
-	const extremes = (order: number) => pickDistinct(full.sort((a,b) => order * (a.bytes - b.bytes) || a.start - b.start),
-		limit, (a,b) => Math.abs(a.start - b.start) < minSpacing);
-	return { timeline, lowMotionWindows: extremes(1), highMotionWindows: extremes(-1) };
+	type Bin = (typeof full)[number];
+	const extremes = (size: (bin: Bin) => number, count = limit, picked?: Bin[]) => pickDistinct(full.sort((a,b) => size(a) - size(b) || a.start - b.start),
+		count, (a,b) => Math.abs(a.start - b.start) < minSpacing, picked);
+	const lowMotionWindows = extremes(s => s.bytes);
+	// Periodic keyframes outrank a brief change in a still scene. Rank the last
+	// two peaks without each second's largest packet.
+	const highMotionWindows = extremes(s => s.largest - s.bytes, limit, extremes(s => -s.bytes, Math.max(1, limit - 2)));
+	return { timeline, lowMotionWindows, highMotionWindows };
 }
 
 const atMs = (offset: number, ms: number) => (offset * 1000 + ms) / 1000;
@@ -162,22 +173,22 @@ export async function analyzeAudioEvents(path: string, meta: VideoMeta,
 	// gaps are silence for this locator, not evidence of recorded coverage.
 	for (let elapsed = 0; elapsed < end - start; elapsed += 120) {
 		const base = start + elapsed;
-		const from = base === start ? 0 : 500, offset = base - from / 1000;
-		const duration = Math.min(end - offset, 120.5 + from / 1000);
+		const from = Math.min(500, Math.floor(base * 1000)), offset = base - from / 1000;
+		const span = Math.min(120, end - base), duration = span + 0.5 + from / 1000;
 		const { stdout } = await runVideoTool("ffmpeg", ["-nostdin", "-xerror", "-filter_threads", "1", ...videoInput,
 			"-ss", ffmpegTime(offset), "-t", ffmpegTime(duration), "-i", path, "-map", `0:a:${stream}`,
 			"-af", `atrim=start=0:end=${duration.toFixed(6)},aresample=${hz}:async=1:first_pts=0`,
 			"-ac", "1", "-ar", String(hz), "-threads", "1", "-f", "s16le", "pipe:1"], signal,
 			{ maxBuffer: Math.ceil(duration * hz * 2) + 65536, failure: "Cannot analyze video audio" });
 		const energy = energies(stdout);
-		const to = Math.min(energy.ms, from + 120000);
+		const to = Math.min(energy.ms, from + Math.round(span * 1000));
 		if (to <= from) { finishSilence(base); continue; } // Delayed track.
-		events.push(...onsets(energy, offset, dense).filter(e => e.time >= base && e.time < base + 120));
+		events.push(...onsets(energy, offset, dense).filter(e => e.time >= base && e.time < base + span));
 		for (let i = from; i < to; i += 10) {
 			if (rms(energy.power, i, Math.min(to, i+10)) <= threshold) quiet ??= atMs(offset, i);
 			else finishSilence(atMs(offset, i));
 		}
-		if (to < from + 120000 || elapsed + 120 >= end - start) finishSilence(atMs(offset, to));
+		if (to < from + Math.round(span * 1000) || elapsed + 120 >= end - start) finishSilence(atMs(offset, to));
 	}
 	return { events: dense ? rejectEchoes(events) : events, silence };
 }

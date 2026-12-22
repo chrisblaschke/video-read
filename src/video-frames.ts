@@ -28,12 +28,12 @@ export const videoInput = [
 export const cancelled = () => new DOMException("Video read cancelled", "AbortError");
 
 export function runVideoTool(tool: "ffprobe" | "ffmpeg", args: string[], signal?: AbortSignal,
-	options: { stdin?: Buffer; maxBuffer?: number; failure?: string } = {}) {
+	options: { stdin?: Buffer; maxBuffer?: number; failure?: string; timeout?: number } = {}) {
 	return new Promise<{ stdout: Buffer; stderr: Buffer }>((resolve, reject) => {
 		if (signal?.aborted) return reject(cancelled());
 		const probe = tool === "ffprobe";
 		const child = execFile(process.env[tool.toUpperCase()] || tool, ["-v", "quiet", ...args], {
-			encoding: "buffer", signal, timeout: probe ? 10_000 : 30_000, killSignal: "SIGKILL",
+			encoding: "buffer", signal, timeout: options.timeout ?? (probe ? 10_000 : 30_000), killSignal: "SIGKILL",
 			maxBuffer: options.maxBuffer ?? (probe ? 256 * 1024 : 6 * 1024 * 1024 * 3 / 4),
 		}, (err, stdout, stderr) => {
 			// Node's original error includes argv and may include private filenames.
@@ -198,6 +198,17 @@ async function readTargets(path: string, meta: VideoMeta, targets: number[], end
 	return results.flat();
 }
 
+// Targets must be keyframe times. Decoding only keyframes in a few passes is far
+// cheaper than seeking, unless most keyframes in the range (total) are unwanted.
+export async function readKeyframes(path: string, meta: VideoMeta, targets: number[], total: number, end: number, opts: Display, signal?: AbortSignal) {
+	const runs = total > 12 * targets.length ? targets.length : Math.min(8, targets.length), edge = (i: number) => Math.floor(i * targets.length / runs);
+	const results = await videoPool(runs, videoWorkers, signal, (i, stop) => {
+		const run = targets.slice(edge(i), edge(i + 1));
+		return decodeWindow(path, meta, run, Math.min(end, run.at(-1)! + 1), opts, stop, true, undefined, true);
+	});
+	return results.flat().map(jpeg);
+}
+
 export function videoClock(meta: VideoMeta) {
 	const [num, den] = meta.timeBase.split("/").map(Number);
 	const origin = meta.origin * den / num;
@@ -215,7 +226,7 @@ export function videoClock(meta: VideoMeta) {
 }
 
 async function decodeWindow(path: string, meta: VideoMeta, targets: number[], end: number,
-	{ maxEdge, crop }: Display, signal: AbortSignal | undefined, exact: boolean, rgb?: Size): Promise<Picture[]> {
+	{ maxEdge, crop }: Display, signal: AbortSignal | undefined, exact: boolean, rgb?: Size, keys = false): Promise<Picture[]> {
 	const start = targets[0];
 	const { x, y, width, height } = crop ?? { x: 0, y: 0, width: meta.width, height: meta.height };
 	const { boundary, seconds } = videoClock(meta);
@@ -245,13 +256,13 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 	const seek = Math.max(0, start - (exact ? 0.25 : 2));
 	const { stdout, stderr } = await runVideoTool("ffmpeg", [
 		"-nostdin", "-xerror", "-copyts", "-filter_threads", exact ? "1" : "2", ...videoInput,
-		...(seek ? ["-ss", ffmpegTime(seek)] : []), "-t", ffmpegTime(end - seek + 1), "-i", path,
+		...(keys ? ["-discard:v", "nokey", "-skip_frame", "nokey"] : []), ...(seek ? ["-ss", ffmpegTime(seek)] : []), "-t", ffmpegTime(end - seek + 1), "-i", path,
 		"-map", `0:${meta.streamIndex}`, "-vf", filters.join(","), "-frames:v", String(crossings.length),
 		"-fps_mode", "passthrough", "-enc_time_base", meta.timeBase, "-threads", "1",
 		...(rgb ? ["-c:v", "rawvideo", "-pix_fmt", "rgb24"] : jpegEncoder),
 		// With logs disabled, fd 2 is a packet index. Use sizes, not JPEG marker scans.
 		"-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "{pts} {tb} {size}", "-f", rgb ? "rawvideo" : "image2pipe", "pipe:1",
-	], signal);
+	], signal, keys ? { maxBuffer: 64 * 1024 * 1024 } : {});
 	const frames = [];
 	let offset = 0, last = first - 1;
 	for (const line of stderr.toString().split("\n")) {

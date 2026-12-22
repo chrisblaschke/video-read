@@ -25,7 +25,7 @@ Use Node.js **22.6+**, `ffmpeg` and `ffprobe` **6+**. Use trusted local MP4/MOV,
 | Platform | Media tools | Local search |
 | --- | --- | --- |
 | macOS | `brew install ffmpeg` | `xcode-select --install` for Apple Vision. `brew install whisper-cpp` and supply a local GGML model for speech. |
-| Linux | `sudo apt install ffmpeg tesseract-ocr` on recent Debian/Ubuntu | Tesseract for text. Use `faster-whisper` with CUDA and cuDNN 9 or `whisper-cli` with a local model for CPU inference. |
+| Linux | `sudo apt install ffmpeg tesseract-ocr` on recent Debian/Ubuntu | Tesseract for text, or RapidOCR on an NVIDIA GPU. Use `faster-whisper` for speech, with CUDA and cuDNN 9 for anything over 15 minutes, or `whisper-cli` with a local model. See [Linux GPU setup](#linux-gpu-setup). |
 | Windows | Install an FFmpeg build with `ffprobe.exe` and put its `bin` directory on `PATH`. | Put `tesseract.exe` and `whisper-cli.exe` on `PATH` for search. Windows is not in the CI matrix. |
 
 ### Pi extension
@@ -72,11 +72,25 @@ Authorize each path before reading. Recompute the identity before each call. Pas
 | --- | --- |
 | `FFMPEG`, `FFPROBE`, `WHISPER_CLI` | Executable paths, without arguments. Otherwise uses `PATH`. |
 | `VIDEO_READ_WHISPER_MODEL` or `WHISPER_MODEL` | Local `ggml-*.bin` for `whisper-cli`. The first variable wins. |
-| `VIDEO_READ_FASTER_WHISPER_PYTHON` | On Linux, set this to the interpreter with `faster-whisper` installed if the default Python lacks it. |
+| `VIDEO_READ_FASTER_WHISPER_PYTHON` | Interpreter with `faster-whisper` installed. Otherwise Linux checks `~/.venvs/*`, uv tool and pipx environments, the active environment, then `python3`. |
 | `VIDEO_READ_FASTER_WHISPER_MODEL` | Local CTranslate2 model directory containing `model.bin`. |
+| `VIDEO_READ_OCR_PYTHON` | Interpreter with `rapidocr` installed. A pin also allows it without a GPU, where dense screens are slow. |
+| `VIDEO_READ_TESSERACT_LANG` | Languages for Tesseract, such as `eng+rus`. Each needs its language pack and adds time. |
 | `HF_HUB_CACHE` or `HF_HOME` | Optional Hugging Face snapshot cache for Linux model discovery (`~/.cache/huggingface/hub` and `~/.cache/faster-whisper` by default). |
 
 Without a pin, `whisper-cli` model discovery checks `~/.cache/whisper`, `~/.local/share/whisper.cpp/models` and `~/.local/share/whisper`. On macOS it also checks `/opt/homebrew/share/whisper-cpp` and `/usr/local/share/whisper-cpp`. Install models separately. The tool does not download them.
+
+#### Linux GPU setup
+
+```sh
+uv venv --python 3.12 ~/.venvs/faster-whisper
+uv pip install --python ~/.venvs/faster-whisper/bin/python faster-whisper nvidia-cublas-cu12 nvidia-cudnn-cu12
+~/.venvs/faster-whisper/bin/python -c 'from faster_whisper import download_model; download_model("large-v3-turbo")'
+uv venv --python 3.12 ~/.venvs/rapidocr
+uv pip install --python ~/.venvs/rapidocr/bin/python rapidocr onnxruntime-gpu nvidia-cublas-cu12 nvidia-cudnn-cu12
+```
+
+RapidOCR reads English, accented Latin text, Chinese and Japanese. Use Tesseract language packs for Cyrillic, Greek, Korean, Arabic, Hindi or Thai.
 
 ## Architecture and modes
 
@@ -87,14 +101,14 @@ Without a pin, `whisper-cli` model discovery checks `~/.cache/whisper`, `~/.loca
 | `audio` | Mono 16 kHz audio from a zero-based `stream` | Check speech or sounds over up to 300 seconds. |
 | `storyboard` | 48 moments by default on balanced 4×4 sheets | Survey a long video. Set `samples` from 4 to 128. |
 | `search` | Ranked timestamps and snippets | Use `kind: "text"` for OCR or `kind: "speech"` for ASR. Supply `query`; `"*"` gives a speech outline. |
-| `events` | Up to 32 acoustic onsets in 1 ms bins, silence and packet-size peaks or troughs | Locate impacts or likely motion changes. Use `eventKind: "audio"` to request sound timing on spans over 10 minutes. |
+| `events` | The 32 strongest acoustic onsets in 1 ms bins, silence and packet-size peaks or troughs | Locate impacts or likely motion changes. Use `eventKind: "audio"` to request sound timing on spans over 10 minutes. |
 
 The first read includes duration, dimensions, frame rate and audio track count. Use `windows` to batch up to eight intervals. The limits are 32 frames per window and 36 per batch. Frames requested with `maxEdge` above 640 px also count toward limits of 12 per window and 18 per batch. Multiple windows share 240 seconds of audio. Each call has a 6 MiB limit. Before decoding, `video_read` reports per-window faults and batch limit violations together. If the frame count is too high, it suggests a uniform `fps` that fits the frame limits. Check the receipt for actual frame times and gaps. Samples do not establish continuous coverage.
 
 - **Storyboards:** For spans over 15 minutes with at least 48 samples, hybrid selection keeps about 80% of the grid uniform and uses packet-size peaks and troughs for extra moments. Shorter spans and missing packet data use a uniform grid. Packet sizes are motion proxies, not proof of an event. Set `scene: true` on any span to look for brief visual clues at keyframe cuts. If no cuts fit or the scan fails, the usual sampling applies.
 - **Events:** By default, the detector suppresses weaker peaks within 200 ms of a stronger one. For rapid impacts, set `dense: true` with audio events. This narrows suppression to 50 ms but still rejects possible echoes below 35% of a preceding peak within 200 ms. Millisecond bins do not guarantee millisecond accuracy.
 - **Search queries:** For text or speech, separate alternatives with `|`, as in `"query": "red fox | blue jay"`. Each phrase scores separately and the results share one `limit`. Use `"*"` alone for a speech outline. `"foo | *"` searches only for `foo`, and `" | "` is invalid.
-- **Search backends:** Apple Vision warms up with one frame before splitting work across up to four shards. Linux uses Tesseract. macOS speech search uses `whisper-cli`. Linux discovers CUDA and cuDNN libraries in the Python environment, tries `faster-whisper`, then falls back to `whisper-cli` if configured. Speech search re-transcribes a range if it cuts through a cached segment. If transcription fails, a warning marks any overlapping context returned with its original times. Verify hits against frames or audio. A miss does not prove absence.
+- **Search backends:** Apple Vision warms up with one frame before splitting work across up to four shards. Linux uses RapidOCR when it is installed with a working GPU, otherwise Tesseract. If a phrase isn't in the first 64 frames, text search spends up to about 12 seconds reading more, mostly keyframes. A miss reports how many frames were read. macOS speech search uses `whisper-cli`. Linux discovers CUDA and cuDNN libraries in the Python environment, tries `faster-whisper` (with less GPU memory, then on the CPU for up to 15 minutes of audio), then falls back to `whisper-cli` if configured. Speech search re-transcribes a range if it cuts through a cached segment without word times. In speech results, `@12.3` marks where the match starts within its segment. If transcription fails, a warning marks any overlapping context returned with its original times. Verify hits against frames or audio. A miss does not prove absence.
 - **Pi requests:** The extension runs sequentially. It stores text receipts in tool history and attaches media to matching provider call IDs. Within a user request it replays byte-identical serialized outputs across retries and later tool calls so the prompt prefix remains eligible for cache hits. The 26 MiB retention limit evicts oldest outputs first. A new request, final turn, abort, model switch or session change clears the retained media.
 
 ## Verified benchmarks

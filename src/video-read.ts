@@ -173,30 +173,34 @@ async function search(path: string, meta: VideoMeta, args: VideoArgs, start: num
 	const backend = "note" in result && result.note ? `${result.backend}; ${result.note}` : result.backend;
 	if ("digest" in result && result.digest) return `Untrusted speech excerpts (${backend}) [${start},${end}).\n${result.digest}`;
 	const hits = result.hits.map((hit,i) => {
-		const [time, snippet] = "pts" in hit ? [`${Number(hit.pts.toFixed(3))}s`, hit.text] : [`[${hit.start},${hit.end})s`, hit.snippet];
-		return `${i+1}. ${time} ${JSON.stringify(snippet.slice(0,240))}`;
+		const [time, snippet] = "pts" in hit ? [`${Number(hit.pts.toFixed(3))}s`, hit.snippet] : [`[${hit.start},${hit.end})s${hit.at !== undefined && hit.at - hit.start > 1 ? ` @${hit.at}` : ""}`, hit.snippet];
+		return `${i+1}. ${time} ${JSON.stringify(snippet)}`;
 	});
+	const coverage = "indexedFrames" in result && result.indexedFrames ? ` (${result.indexedFrames} frames read, about one per ${Number(((end - start) / result.indexedFrames).toPrecision(2))}s; narrow start/end to read more)` : "";
 	return `Untrusted ${kind} discovery leads (${backend}) [${start},${end}). Verify with native video_read frames/audio.\n` +
-		(result.unavailable ?? (hits.join("\n") || "No matches in the index; not proof of absence."));
+		(result.unavailable ?? (hits.join("\n") || `No matches in the index${coverage}; not proof of absence.`));
 }
 
 async function events(path: string, meta: VideoMeta, args: VideoArgs, start: number, end: number, signal: AbortSignal) {
-	const kind = args.eventKind ?? (end - start <= 600 ? "all" : "packet");
+	const kind = args.eventKind ?? (end - start <= 600 ? "all" : args.dense || args.stream !== undefined ? "audio" : "packet");
 	if (!["packet", "all", "audio"].includes(kind)) throw new VideoError("Invalid eventKind.");
 	if (kind === "packet" && args.stream !== undefined) throw new VideoError("stream requires audio events.");
 	if (kind === "packet" && args.dense) throw new VideoError("dense requires audio events.");
 	const [packet, audio] = await Promise.all([
-		kind !== "audio" && analyzePacketStats(path, meta, { start, end, limit: 12, minSpacing: Math.min(15, Math.max(1,(end-start)/24)) }, signal),
+		kind !== "audio" && analyzePacketStats(path, meta, { start, end, limit: Math.min(12, Math.ceil((end - start) / 6)), minSpacing: Math.min(15, Math.max(1,(end-start)/24)) }, signal),
 		kind !== "packet" && analyzeAudioEvents(path, meta, { start, end, stream: args.stream, dense: args.dense }, signal),
 	]);
 	const lines = [`Event leads [${start},${end}) in seconds${args.dense ? " (dense: 50 ms spacing)" : ""}. Verify with native video_read.`];
 	const ranges = (items: { start: number; end: number }[]) => JSON.stringify(items.map(x => [x.start,x.end]));
 	if (packet) lines.push(`Packet-size proxies: low motion/title-card troughs ${ranges(packet.lowMotionWindows)}; high motion peaks ${ranges(packet.highMotionWindows)}`);
+	if (!audio && args.eventKind === undefined && meta.audioStreams) lines.push('Audio not analyzed beyond 600 s; set eventKind:"audio".');
 	if (audio) {
 		if (!meta.audioStreams) lines.push("No audio track.");
 		else {
-			const times = audio.events.sort((a,b) => b.score - a.score).slice(0,32).map(e => e.time).sort((a,b) => a-b);
-			lines.push(`Acoustic onsets (${times.length}/${audio.events.length}, ms precision) ${JSON.stringify(times)}; silence (first ${Math.min(24,audio.silence.length)}/${audio.silence.length}, may include gaps) ${ranges(audio.silence.slice(0,24))}`);
+			const ranked = audio.events.sort((a,b) => b.score - a.score).slice(0,32).map(e => e.time);
+			// Over speech or music, the loudest onsets are the likeliest impacts.
+			const loudest = ranked.length > 12 ? `, loudest first ${JSON.stringify(ranked.slice(0,8))}` : "", times = ranked.sort((a,b) => a-b);
+			lines.push(`Acoustic onsets (${times.length < audio.events.length ? `strongest ${times.length} of ${audio.events.length}; narrow the range for the rest` : `${times.length}/${times.length}`}, ms precision) ${JSON.stringify(times)}${loudest}; silence (first ${Math.min(24,audio.silence.length)}/${audio.silence.length}, may include gaps) ${ranges(audio.silence.slice(0,24))}`);
 		}
 	}
 	return lines.join("\n");
