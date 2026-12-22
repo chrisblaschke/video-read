@@ -44,7 +44,15 @@ cd video-read
 pi -e ./src/index.ts
 ```
 
-Select `openai-codex/gpt-6.3-astra` on the ChatGPT subscription. The extension targets that provider's native audio and image payload format and rejects other models. Ask Pi to use `video_read` on a local path. For another provider, use the library and adapt its blocks to your API.
+Ask Pi to use `video_read` on a local path. It works with any Pi model (Pi 0.87+), but what the model receives differs:
+
+| Model | Picture | Sound |
+| --- | --- | --- |
+| `openai-codex/gpt-6.3-astra` on the ChatGPT subscription | Frames and storyboards | Native audio |
+| Other models with image input | Frames and storyboards | A local transcript with segment times, sound onsets and silences, labelled as not heard |
+| Text-only models | None. Use search and events. | The same text |
+
+The transcript needs a local speech backend from the table above. Without one, the receipt says so and still gives onsets.
 
 ### TypeScript library
 

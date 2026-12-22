@@ -21,7 +21,7 @@ interface Segment { start: number; end: number; text: string }
 interface Card { pts: number; text: string }
 interface SpeechResult extends Status {
 	hits: { start: number; end: number; score: number; snippet: string; label: "machine_asr_lead" }[];
-	totalSegments: number; digest?: string; note?: string;
+	totalSegments: number; segments?: Segment[]; digest?: string; note?: string;
 }
 interface TextResult extends Status {
 	hits: (Card & { score: number; source: "ocr" })[];
@@ -456,7 +456,7 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 		const totalSegments = segments.length;
 		if (!totalSegments) note = (note ? note + ". " : "") + 'No intelligible speech detected in this range; use storyboard or kind:"text".';
 		const digest = totalSegments && opts.query.trim() === "*" ? speechDigest(segments, start) : undefined;
-		return { hits: totalSegments ? speechHits(segments, opts.query, limit) : [], digest, backend, note, cached: warm, totalSegments };
+		return { hits: totalSegments ? speechHits(segments, opts.query, limit) : [], digest, backend, note, cached: warm, totalSegments, segments };
 	}
 	// An exact index, even an empty one, takes precedence over any full transcript.
 	for (const engine of indexes) {
