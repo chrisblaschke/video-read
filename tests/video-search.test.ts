@@ -7,7 +7,7 @@ import {
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { searchVideoSpeech, searchVideoText, similar, speechDigest } from "../src/video-search.ts";
+import { searchVideoSpeech, searchVideoText, sentences, similar, speechDigest } from "../src/video-search.ts";
 
 // Isolate both backend discovery and cache state. Mock only inference: packet
 // selection, the media demuxer and the data fed to each backend are real.
@@ -96,7 +96,8 @@ test("OCR reads only JPEGs, normalizes plate punctuation and confusables, dedupl
 	assert.equal(first.indexedFrames, 3);
 	assert.equal(first.cached, false);
 	assert.equal(first.backend, "tesseract");
-	assert.deepEqual(first.hits, [{ source: "ocr", pts: 1, score: 1, text: "Chapter Two W-392 DB R0LL1NG" }]);
+	assert.deepEqual(first.hits, [{ source: "ocr", pts: 1, score: 1, text: "Chapter Two W-392 DB R0LL1NG",
+		snippet: "Chapter Two W-392 DB R0LL1NG" }]);
 	const copy = join(dir, "different-name");
 	copyFileSync(file, copy);
 	for (const query of ["ROLLING", "CHAPTER two", "W392D8", "Chapfer Two", "*", "  "]) {
@@ -119,7 +120,7 @@ test("OCR alternatives score whole phrases once per card, deduplicate, then appl
 	const { dir, file, mock, media } = sandbox(t);
 	media();
 	mock("tesseract", `
-	const cards = ['Alpha River ' + 'x'.repeat(2500), 'Beta Stone', 'Gamma Hall', 'unrelated'];
+	const cards = ['Alpha River ' + 'x'.repeat(20000), 'Beta Stone', 'Gamma Hall', 'unrelated'];
 	const pages = fs.readFileSync(0, 'utf8').trimEnd().split('\\n').map(path => {
 		fs.appendFileSync(process.env.HOME+'/pages', '1');
 		return cards[parseInt(require('node:path').basename(path))];
@@ -130,7 +131,8 @@ test("OCR alternatives score whole phrases once per card, deduplicate, then appl
 	const first = await search(query);
 	assert.equal(first.cached, false);
 	assert.deepEqual(first.hits.map(h => [h.pts, h.score]), [[0.5,1], [1.5,1], [2.5,1]]);
-	assert.equal(Buffer.byteLength(first.hits[0].text), 2048);
+	assert.equal(first.hits[0].text.length, 16384);
+	assert.equal(first.hits[0].snippet.length, 240);
 	const warm = await search(query, 2);
 	assert.equal(warm.cached, true);
 	assert.deepEqual(warm.hits, first.hits.slice(0,2));
@@ -150,7 +152,7 @@ test("sparse OCR combines spaced troughs, sustained spikes and stratified sample
 	const original = join(dir, "real-ffprobe");
 	renameSync(probe, original);
 	mock("ffprobe", `
-	if (process.argv.includes('packet=pts,size')) {
+	if (process.argv.includes('packet=pts,size,flags')) {
 		for (let t = 0; t < 48; t++) {
 			const low = t < 6 || t >= 10 && t < 16;
 			const high = t >= 21 && t < 27 || t >= 37 && t < 43;
@@ -171,7 +173,7 @@ test("a failed packet scan falls back to uniformly spaced OCR samples", async t 
 	const original = join(dir, "real-ffprobe");
 	renameSync(join(dir, "ffprobe"), original);
 	mock("ffprobe", `
-	if (process.argv.includes('packet=pts,size')) process.exit(1);
+	if (process.argv.includes('packet=pts,size,flags')) process.exit(1);
 	process.stdout.write(require('node:child_process').execFileSync(${JSON.stringify(original)}, process.argv.slice(2)));`);
 	const result = await searchVideoText({ file, query: "*", maxCandidates: 4 });
 	assert.equal(result.indexedFrames, 4);
@@ -229,7 +231,7 @@ test("bounded edits must reach the end of both words", () => {
 	assert.equal(similar("march", "marco"), true);
 });
 
-test("CUDA checks imports and cuDNN before WAV decode, with venv libraries only in children", { skip: process.platform !== "linux" }, async t => {
+test("faster-whisper checks imports before WAV decode, with venv libraries only in children", { skip: process.platform !== "linux" }, async t => {
 	const { file, mock, dir, media } = sandbox(t);
 	media();
 	process.env.VIDEO_READ_FASTER_WHISPER_MODEL = dir;
@@ -260,7 +262,9 @@ test("Linux ASR distinguishes missing models, Python modules and cuDNN without e
 	process.env.VIDEO_READ_FASTER_WHISPER_MODEL = dir;
 	for (const [message, expected] of [
 		["ModuleNotFoundError: No module named 'faster_whisper'", /faster_whisper.*VIDEO_READ_FASTER_WHISPER_PYTHON/],
-		["OSError: libcudnn.so.9: cannot open shared object file", /cuDNN 9/],
+		["CPU limit: cuDNN 9 not found", /^cuDNN 9 not found, and CPU speech search takes at most 900 s/],
+		["CPU limit: /home/private", /^CUDA unavailable, and CPU/],
+		["av.error.TypeError: open() got an unexpected keyword", /^faster-whisper failed \(TypeError\)\. Retrying will not help/],
 	] as const) {
 		mock("python3", `console.error(process.env.HOME, "secret", ${JSON.stringify(message)}); process.exit(1);`);
 		const result = await searchVideoSpeech(options);
@@ -291,19 +295,81 @@ test("CUDA transcribes with venv libraries and falls back to whisper-cli on runt
 	process.env.VIDEO_READ_FASTER_WHISPER_PYTHON = join(dir, "bin/python");
 	mock("bin/python", `
 	if (!process.env.LD_LIBRARY_PATH.startsWith(${JSON.stringify(lib)})) process.exit(2);
-	if (process.argv[4].includes("libcudnn.so.9")) process.exit(0);
+	if (process.env.OPENBLAS_NUM_THREADS !== "1") process.exit(2);
+	if (process.argv.length === 5) process.exit(0);
 	if (process.env.FAIL_CUDA) process.exit(1);
 	if (!process.argv[6].endsWith("/01-good")) process.exit(3);
-	console.log(JSON.stringify([{ start: 0.2, end: 0.9, text: "cuda signal" }]));`);
+	fs.appendFileSync(process.env.HOME+"/runs", "1");
+	console.log(JSON.stringify([[0.2, 0.4, " After"], [0.4, 0.8, " twenty"], [0.8, 0.9, "-five"], [1.5, 1.6, " cuda"], [1.6, 2, " signals"]]));`);
 	const ok = await searchVideoSpeech({ file, query: "cuda" });
-	assert.equal(ok.backend, "faster-whisper-cuda");
-	assert.equal(ok.hits[0].snippet, "cuda signal");
+	assert.equal(ok.backend, "faster-whisper");
+	assert.deepEqual([ok.hits[0].start, ok.hits[0].end, ok.hits[0].at, ok.hits[0].snippet], [0.2, 2, 1.5, "After twenty-five cuda signals"]);
+	for (const query of ["25", "twenty five", "signal"]) assert.equal((await searchVideoSpeech({ file, query })).hits.length, 1, query);
+	// Word times let a slice cut a cached segment instead of transcribing again.
+	const cut = await searchVideoSpeech({ file, query: "*", start: 0.5, end: 1.55 });
+	assert.equal(cut.cached, true);
+	assert.match(cut.digest!, /\[0.8s\] -five cuda$/m);
+	assert.equal(readFileSync(join(dir, "runs"), "utf8"), "1");
 	process.env.FAIL_CUDA = "1";
 	t.after(() => delete process.env.FAIL_CUDA);
 	mock("whisper-cli", asr);
 	const fallback = await searchVideoSpeech({ file, start: 1, end: 3, stream: 1, query: "brown fox" });
 	assert.equal(fallback.backend, "whisper-cli");
 	assert.equal(fallback.hits.length, 1);
+});
+
+test("faster-whisper is found in uv, pipx and ~/.venvs environments, skipping broken ones", { skip: process.platform !== "linux" }, async t => {
+	const { file, mock, dir, media } = sandbox(t);
+	media();
+	process.env.VIDEO_READ_FASTER_WHISPER_MODEL = dir;
+	delete process.env.VIDEO_READ_FASTER_WHISPER_PYTHON;
+	const names = ["UV_TOOL_DIR", "XDG_DATA_HOME", "VIRTUAL_ENV", "CONDA_PREFIX"], old = names.map(name => process.env[name]);
+	names.forEach(name => delete process.env[name]);
+	t.after(() => names.forEach((name, i) => { if (old[i] !== undefined) process.env[name] = old[i]; }));
+	for (const [env, body] of [[".venvs/old", "process.exit(1);"], [".local/share/uv/tools/any-name", "console.log(JSON.stringify([[0, 1, ' found']]));"]]) {
+		mkdirSync(join(dir, env, "lib/python3.12/site-packages/faster_whisper"), { recursive: true });
+		writeFileSync(join(dir, env, "lib/python3.12/site-packages/faster_whisper/__init__.py"), "");
+		mkdirSync(join(dir, env, "bin"));
+		mock(join(env, "bin/python"), body);
+	}
+	assert.equal((await searchVideoSpeech({ file, query: "found" })).hits[0].snippet, "found");
+});
+
+test("words become sentences bounded by pauses, punctuation and length", () => {
+	const rows = (n: number, from = 0): [number, number, string][] => Array.from({ length: n }, (_, i) => [from + i, from + i + 0.9, ` w${i}`]);
+	assert.deepEqual(sentences([]), []);
+	assert.deepEqual(sentences([[0, 1, " Hi."], [1, 2, " All"], [2, 3.5, " done."], [3.5, 60, " Next"], [61, 62, " one"]])
+		.map(s => [s.start, s.end, s.text]), [[0, 3.5, "Hi. All done."], [3.5, 5.5, "Next"], [61, 62, "one"]]);
+	assert.ok(sentences(rows(60)).every(s => s.end - s.start <= 11));
+});
+
+test("an OCR miss reads more of the video once, and reports how much", async t => {
+	const { file, mock, media, dir } = sandbox(t);
+	media(200);
+	mock("tesseract", `
+	const pages = fs.readFileSync(0, "utf8").trimEnd().split("\\n");
+	fs.appendFileSync(process.env.HOME+"/pages", "1".repeat(pages.length));
+	process.stdout.write(pages.map((_, i) => "Common "+pages.length+" "+i).join("\\f"));`);
+	const read = () => readFileSync(join(dir, "pages"), "utf8").length;
+	const first = (await searchVideoText({ file, query: "common" })).indexedFrames;
+	assert.ok(first >= 56 && first <= 64 && read() === first);
+	const miss = await searchVideoText({ file, query: "absent" });
+	assert.equal(miss.cached, false);
+	assert.ok(miss.indexedFrames > 128, String(miss.indexedFrames));
+	assert.equal(read(), miss.indexedFrames);
+	const again = await searchVideoText({ file, query: "missing" });
+	assert.deepEqual([again.cached, again.indexedFrames, read()], [true, miss.indexedFrames, miss.indexedFrames]);
+});
+
+test("snippets center on exact, fuzzy and split matches deep in a dense screen", async t => {
+	const { file, mock, media } = sandbox(t);
+	media();
+	mock("tesseract", `process.stdin.resume(); process.stdout.write("filler words ".repeat(400) + "near G\u00f6rlitz station W-392 DB " + "more filler ".repeat(400));`);
+	for (const [query, expected] of [["G\u00f6rlitz", /G\u00f6rlitz/], ["gorlitz", /G\u00f6rlitz/], ["Gorlitx", /G\u00f6rlitz/], ["w392db", /W-392 DB/], ["station missing", /station/]] as const) {
+		const [hit] = (await searchVideoText({ file, query, maxCandidates: 1 })).hits;
+		assert.match(hit.snippet, expected, query);
+		assert.equal(hit.snippet.length, 240);
+	}
 });
 
 test("single-frame Vision OCR skips empty shard pool cleanly", { skip: process.platform !== "darwin" }, async t => {
@@ -395,7 +461,7 @@ test("ASR alternatives retain the best overlapping phrase, clip snippets and reu
 	assert.equal(phrase.cached, true);
 	assert.deepEqual(phrase.hits.map(h => [h.start, h.end, h.snippet]), [[0,1,"quick brown fox jumps"]]);
 	const last = await search("final words");
-	assert.equal(Buffer.byteLength(last.hits[0].snippet), 600);
+	assert.equal(last.hits[0].snippet.length, 240);
 	assert.ok(last.hits[0].score > (await search("final")).hits[0].score);
 	assert.deepEqual(first.hits, [last.hits[0], phrase.hits[0]].sort((a,b) => b.score - a.score));
 	assert.deepEqual((await search(query, 1)).hits, [first.hits[0]]);

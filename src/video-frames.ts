@@ -34,13 +34,13 @@ const decodeFailure = "Cannot decode video frames (requires FFmpeg 6+)";
 export const cancelled = () => new DOMException("Video read cancelled", "AbortError");
 
 export function runVideoTool(tool: "ffprobe" | "ffmpeg", args: string[], signal?: AbortSignal,
-	options: { stdin?: Buffer; maxBuffer?: number; failure?: string; enough?: (chunk: string) => boolean } = {}) {
+	options: { stdin?: Buffer; maxBuffer?: number; failure?: string; timeout?: number; enough?: (chunk: string) => boolean } = {}) {
 	return new Promise<{ stdout: Buffer; stderr: Buffer }>((resolve, reject) => {
 		if (signal?.aborted) return reject(cancelled());
 		const probe = tool === "ffprobe";
 		let stopped = false;
 		const child = execFile(process.env[tool.toUpperCase()] || tool, ["-v", "quiet", ...args], {
-			encoding: "buffer", signal, timeout: probe ? 10_000 : 30_000, killSignal: "SIGKILL",
+			encoding: "buffer", signal, timeout: options.timeout ?? (probe ? 10_000 : 30_000), killSignal: "SIGKILL",
 			maxBuffer: options.maxBuffer ?? (probe ? 256 * 1024 : 6 * 1024 * 1024 * 3 / 4),
 		}, (err, stdout, stderr) => {
 			// Node's original error includes argv and may include private filenames.
@@ -229,6 +229,23 @@ async function readTargets(path: string, meta: VideoMeta, targets: number[], end
 	return pictures;
 }
 
+// Targets must be keyframe times. Decoding only keyframes in a few passes is far
+// cheaper than seeking, unless most keyframes in the range (total) are unwanted.
+export async function readKeyframes(path: string, meta: VideoMeta, targets: number[], total: number, end: number, opts: Display, signal?: AbortSignal) {
+	const runs = total > 12 * targets.length ? targets.length : Math.min(8, targets.length), edge = (i: number) => Math.floor(i * targets.length / runs);
+	const results = await videoPool(runs, videoWorkers, signal, (i, stop) => {
+		const run = targets.slice(edge(i), edge(i + 1)), until = Math.min(end, run.at(-1)! + 1);
+		// Around damage, seek to each keyframe so that only the damaged ones are lost.
+		const damaged = (work: Promise<Picture[]>, next: () => Picture[] | Promise<Picture[]>) => work.catch(error => {
+			if (stop.aborted || error.message !== decodeFailure) throw error;
+			return next();
+		});
+		return damaged(decodeWindow(path, meta, run, until, opts, stop, true, undefined, undefined, true),
+			() => damaged(readTargets(path, meta, run, until, { ...opts, workers: 1 }, stop), () => []));
+	});
+	return results.flat().map(jpeg);
+}
+
 export function videoClock(meta: VideoMeta) {
 	const [num, den] = meta.timeBase.split("/").map(Number);
 	const origin = meta.origin * den / num;
@@ -282,7 +299,7 @@ export async function heldSince(path: string, meta: VideoMeta, start: number, si
 }
 
 async function decodeWindow(path: string, meta: VideoMeta, targets: number[], end: number,
-	{ maxEdge, crop }: Display, signal: AbortSignal | undefined, exact: boolean, rgb?: Size, every?: number): Promise<Picture[]> {
+	{ maxEdge, crop }: Display, signal: AbortSignal | undefined, exact: boolean, rgb?: Size, every?: number, keys = false): Promise<Picture[]> {
 	const start = targets[0];
 	const { x, y, width, height } = crop ?? { x: 0, y: 0, width: meta.width, height: meta.height };
 	const { boundary, seconds } = videoClock(meta);
@@ -304,7 +321,7 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 		// JPEG and our RGB conversion are BT.601/full range by default; tag what FFmpeg would misread.
 		...(meta.matrix ? [`setparams=colorspace=${meta.matrix}`] : []),
 		// Needs neighbouring frames, so it runs before select. It doubles the clock.
-		...(meta.interlaced ? ["bwdif=mode=send_frame:deint=interlaced", "settb=intb*2"] : []),
+		...(meta.interlaced && !keys ? ["bwdif=mode=send_frame:deint=interlaced", "settb=intb*2"] : []),
 		`select='lt(pts,${stop})*(${witness ? "isnan(prev_selected_pts)+" : ""}${pick})'`,
 		// FFmpeg autorotates before user filters. Normalize anamorphic sources
 		// to the same square-pixel coordinates as the model's display crop.
@@ -334,13 +351,13 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 			"-nostdin", "-xerror", ...extra, "-copyts", "-reinit_filter", "0", "-filter_threads", exact ? "1" : "2", ...videoInput,
 			// One dense window decodes alone; sparse runs already share the CPU. 8K frames are 100 MB each.
 			...(exact || meta.width * meta.height > 9e6 ? [] : ["-threads", "8"]),
-			...(seek ? ["-ss", ffmpegTime(seek)] : []), "-t", ffmpegTime(end - seek + 1), "-i", path,
+			...(keys ? ["-discard:v", "nokey", "-skip_frame", "nokey"] : []), ...(seek ? ["-ss", ffmpegTime(seek)] : []), "-t", ffmpegTime(end - seek + 1), "-i", path,
 			"-map", `0:${meta.streamIndex}`, "-vf", filters.join(","), "-frames:v", String(count),
 			"-fps_mode", "passthrough", "-enc_time_base", meta.timeBase, "-threads", "1",
 			...(rgb ? ["-c:v", "rawvideo", "-pix_fmt", "rgb24"] : jpegEncoder),
 			// With logs disabled, fd 2 is a packet index. Use sizes, not JPEG marker scans.
 			"-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "{pts} {tb} {size}", "-f", rgb ? "rawvideo" : "image2pipe", "pipe:1",
-		], signal);
+		], signal, keys ? { maxBuffer: 64 * 1024 * 1024 } : {});
 		// A cut-off recording ends in a partial packet. Drop it and retry, still failing on
 		// decoder errors: concealed damage and encrypted video look like real pictures.
 		const { stdout, stderr } = await decode([]).catch(error => {

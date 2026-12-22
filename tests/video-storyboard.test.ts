@@ -149,7 +149,7 @@ test("failed scene scan retains packet peaks and troughs; packet failure restore
     if (options.args.includes("-skip_frame")) {
       scans++;
       options.file = "missing-scene-scanner-for-test";
-    } else if (failPackets && options.file === "ffprobe" && options.args.includes("packet=pts,size")) {
+    } else if (failPackets && options.file === "ffprobe" && options.args.includes("packet=pts,size,flags")) {
       failures++;
       options.file = "missing-ffprobe-for-test";
     }

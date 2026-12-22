@@ -10,21 +10,23 @@ import {
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { ffmpegTime } from "./media-audio.ts";
-import { probeVideo, readSparseJpegs, videoPool, type VideoMeta } from "./video-frames.ts";
-import { packetBins, pickDistinct } from "./video-events.ts";
+import { probeVideo, readKeyframes, readSparseJpegs, videoPool, type VideoMeta } from "./video-frames.ts";
+import { packetScan, pickDistinct } from "./video-events.ts";
 
 interface Search {
 	file: string; query: string; start?: number; end?: number; limit?: number; signal?: AbortSignal;
 }
 interface Status { cached: boolean; backend: string; unavailable?: string }
-interface Segment { start: number; end: number; text: string }
+// Word start times, when the backend has them. Joined words spell the text.
+type Word = [start: number, text: string];
+interface Segment { start: number; end: number; text: string; words?: Word[] }
 interface Card { pts: number; text: string }
 interface SpeechResult extends Status {
-	hits: { start: number; end: number; score: number; snippet: string; label: "machine_asr_lead" }[];
+	hits: { start: number; end: number; at?: number; score: number; snippet: string; label: "machine_asr_lead" }[];
 	totalSegments: number; segments?: Segment[]; digest?: string; note?: string;
 }
 interface TextResult extends Status {
-	hits: (Card & { score: number; source: "ocr" })[];
+	hits: (Card & { score: number; source: "ocr"; snippet: string })[];
 	indexedFrames: number;
 }
 
@@ -126,11 +128,15 @@ function run(bin: string, args: string[], task: string, signal?: AbortSignal, ti
 			if (err) {
 				if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return fail(new VideoError(`${task} exceeded output limit`));
 				if (err.killed || err.code === "ETIMEDOUT") return fail(new VideoError(`${task} timed out`));
-				if (task === "CUDA preflight" || task === "CUDA ASR") {
+				if (task === "faster-whisper") {
 					if (err.code === "ENOENT" || err.code === "EACCES") return fail(new VideoError("Python not found; check VIDEO_READ_FASTER_WHISPER_PYTHON"));
 					if (/No module named ['"]faster_whisper['"]/.test(stderr))
 						return fail(new VideoError("Python module faster_whisper not found; set VIDEO_READ_FASTER_WHISPER_PYTHON to the interpreter with faster-whisper installed"));
-					if (/libcudnn|cuDNN.*(?:missing|not found|cannot open)/i.test(stderr)) return fail(new VideoError("Cannot load cuDNN 9 for faster-whisper CUDA"));
+					const cpu = /CPU limit: (.*)$/m.exec(stderr);
+					if (cpu) return fail(new VideoError(`${/^(?:no CUDA device|cuDNN 9 not found|CUDA failed)$/.exec(cpu[1])?.[0] ?? "CUDA unavailable"}, and CPU speech search takes at most ${cpuSeconds} s. Set start and end`));
+					// The exception class is safe to show. Its message may not be.
+					const kind = [...stderr.matchAll(/\b(\w+(?:Error|Exception)):/g)].at(-1)?.[1];
+					return fail(new VideoError(`faster-whisper failed${kind ? ` (${kind})` : ""}. Retrying will not help: check its installation`));
 				}
 				return fail(new VideoError(`${task} failed`));
 			}
@@ -140,7 +146,9 @@ function run(bin: string, args: string[], task: string, signal?: AbortSignal, ti
 	});
 }
 
-const words = (s: string): string[] => s.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+// Ignore accents, which queries and OCR often drop, on Latin, Greek and Cyrillic letters.
+const plain = (s: string) => s.normalize("NFKC").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFC");
+const words = (s: string): string[] => plain(s).match(/[\p{L}\p{N}]+/gu) ?? [];
 const fold = (s: string) => s.replace(/0/g, "o").replace(/[1l]/g, "i");
 
 // Bounded Levenshtein: reject on length or once an entire row exceeds budget.
@@ -176,24 +184,87 @@ function alternatives(query: string) {
 	return out;
 }
 
+// "twenty-five" and "25" should match whichever form ASR or the query uses.
+const units = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(" ");
+const tens = "twenty thirty forty fifty sixty seventy eighty ninety".split(" ");
+function spoken(text: string) {
+	const out: string[] = [];
+	let n: number | undefined;
+	for (const word of words(text)) {
+		const unit = units.indexOf(word), ten = tens.indexOf(word);
+		if (n && word === "hundred" && n < 10) n *= 100;
+		else if (n && word === "thousand" && n < 1000) n *= 1000;
+		else if (n && unit > 0 && (n % 100 === 0 || (unit < 10 && n % 100 >= 20 && n % 10 === 0))) n += unit;
+		else if (n && ten >= 0 && n % 100 === 0) n += 20 + 10 * ten;
+		else {
+			if (n !== undefined) out.push(String(n));
+			n = unit >= 0 ? unit : ten >= 0 ? 20 + 10 * ten : undefined;
+			if (n === undefined) out.push(word);
+		}
+	}
+	if (n !== undefined) out.push(String(n));
+	return out;
+}
+
+// Center a bounded excerpt on the match: a dense screen can hold thousands of characters.
+function excerpt(text: string, queries: string[], width = 240) {
+	const tokens = [...text.matchAll(/[\p{L}\p{N}\p{M}]+/gu)].map(m => ({ index: m.index, end: m.index + m[0].length, word: spoken(m[0]).join("") }));
+	let from: number | undefined, to = 0, best = 0;
+	for (const query of queries) {
+		const terms = [...new Set(spoken(query))];
+		const matched = tokens.flatMap(t => {
+			let term = terms.indexOf(t.word), weight = 1;
+			if (term < 0) { term = terms.findIndex(q => similar(fold(q), fold(t.word)) || inflected(q, t.word)); weight = 0.9; }
+			return term < 0 ? [] : [{ ...t, term, weight }];
+		});
+		// Prefer the span covering most query words.
+		for (const [i, first] of matched.entries()) {
+			const near = matched.slice(i, i + 64).filter(t => t.end - first.index <= width);
+			const weights = new Map<number, number>();
+			for (const t of near) weights.set(t.term, Math.max(t.weight, weights.get(t.term) ?? 0));
+			const score = [...weights.values()].reduce((a, b) => a + b, 0) / terms.length;
+			if (score > best) { best = score; from = first.index; to = near.at(-1)!.end; }
+		}
+	}
+	// OCR splits and joins words: "W-392 DB" matches w392db.
+	if (best < 0.9) {
+		let joined = "";
+		const offsets = tokens.map(t => { const at = joined.length; joined += fold(words(text.slice(t.index, t.end)).join("")); return at; });
+		for (const query of queries) {
+			const needle = fold(words(query).join("")), at = needle ? joined.indexOf(needle) : -1;
+			if (at < 0) continue;
+			from = tokens[offsets.findLastIndex(n => n <= at)].index;
+			to = tokens[offsets.findLastIndex(n => n < at + needle.length)].end;
+			break;
+		}
+	}
+	const start = from === undefined ? 0 : Math.max(0, Math.min(from, from - Math.floor((width - (to - from)) / 2), text.length - width));
+	return { from, snippet: text.slice(start, start + width) };
+}
+
 function speechHits(segments: Segment[], query: string, limit: number) {
-	const phrases = alternatives(query).map(words);
-	const hit = (i: number, last: number, score: number) => ({
-		start: segments[i].start, end: segments[last].end, score, label: "machine_asr_lead" as const,
-		snippet: segments.slice(i, last + 1).map(s => s.text).join(" ").slice(0, 600),
-	});
+	const queries = alternatives(query), phrases = queries.map(spoken);
+	const hit = (i: number, last: number, score: number) => ({ i, last, start: segments[i].start, end: segments[last].end, score });
 	// Outline/browse requests need evenly spaced examples, not a ranked index.
 	const browse = () => {
 		const n = Math.min(limit, segments.length);
-		return Array.from({ length: n }, (_, i) => Math.floor(i * segments.length / n)).map(i => hit(i,i,1));
+		return Array.from({ length: n }, (_, i) => Math.floor(i * segments.length / n)).map(i => show(hit(i,i,1)));
 	};
+	function show({ i, last, ...bounds }: ReturnType<typeof hit>) {
+		const rows = segments.slice(i, last + 1), timed = rows.every(s => s.words) ? rows.flatMap(s => s.words!) : [];
+		const joined = timed.map(w => w[1]).join("");
+		const { from, snippet } = excerpt(joined.trim() || rows.map(s => s.text).join(" "), queries);
+		let left = (from ?? NaN) + joined.length - joined.trimStart().length;
+		const at = timed.find(w => (left -= w[1].length) < 0)?.[0];
+		return { ...bounds, ...(at === undefined ? {} : { at }), snippet, label: "machine_asr_lead" as const };
+	}
 	if (!phrases.length) return [];
 	if (phrases.length === 1 && !phrases[0].length) return browse();
 	// Share tokenization and word locations across alternatives. A word counts
 	// once per segment for document frequency, even when spoken repeatedly.
 	const locations = new Map<string, number[]>();
 	const tokens = segments.map((s, i) => {
-		const row = words(s.text);
+		const row = spoken(s.text);
 		for (const word of new Set(row)) {
 			const indices = locations.get(word);
 			if (indices) indices.push(i);
@@ -203,7 +274,7 @@ function speechHits(segments: Segment[], query: string, limit: number) {
 	});
 	const avg = tokens.reduce((n, row) => n + row.length, 0) / segments.length || 1;
 	// Singles (even i+last) and adjacent pairs (odd) have unique keys.
-	const best = new Map<number, SpeechResult["hits"][number]>();
+	const best = new Map<number, ReturnType<typeof hit>>();
 	for (const parts of phrases) {
 		if (!parts.length) continue;
 		const phrase = parts.join(" ");
@@ -224,15 +295,23 @@ function speechHits(segments: Segment[], query: string, limit: number) {
 	}
 	const results = [...best.values()];
 	return pickDistinct(results.sort((a,b) => b.score - a.score || a.start - b.start), limit,
-		(a,b) => a.start < b.end && a.end > b.start);
+		(a,b) => a.start < b.end && a.end > b.start).map(show);
+}
+
+// Plurals, tenses and similar endings: "jump" finds "jumping".
+function inflected(a: string, b: string) {
+	let n = 0;
+	while (n < a.length && a[n] === b[n]) n++;
+	return n >= 4 && n >= Math.max(a.length, b.length) - 3 && n >= Math.min(a.length, b.length) - 1;
 }
 
 function speechCandidates(parts: string[], locations: Map<string, number[]>, total: number) {
 	const candidates = new Set<number>(), weights = new Map<string, number>();
 	for (const term of new Set(parts)) {
-		if (locations.has(term)) weights.set(term, 1);
-		else if (term.length >= 4) for (const word of locations.keys()) {
-			if (!weights.has(word) && similar(term, word)) weights.set(word, 0.55);
+		const exact = locations.has(term);
+		if (exact) weights.set(term, 1);
+		if (term.length >= 4) for (const word of locations.keys()) {
+			if (!weights.has(word) && (inflected(term, word) || (!exact && similar(term, word)))) weights.set(word, 0.55);
 		}
 	}
 	for (const [word, weight] of weights) {
@@ -265,14 +344,54 @@ export function speechDigest(segments: Segment[], start: number) {
 	})].join("\n");
 }
 
+// Load the PCM here: PyAV releases have broken faster-whisper's own decoder.
+// Without timestamp tokens the model decodes faster and drops fewer utterances;
+// word alignment supplies the times. Low GPU memory and CPU are fallbacks.
+const cpuSeconds = 900;
 const fasterWhisper = `
-import json, sys
+import ctypes, json, sys, wave
+import numpy as np
+from ctranslate2 import get_cuda_device_count
 from faster_whisper import WhisperModel, BatchedInferencePipeline
-model = WhisperModel(sys.argv[2], device='cuda', compute_type='float16', local_files_only=True)
-segments, _ = BatchedInferencePipeline(model=model).transcribe(sys.argv[1], beam_size=1, batch_size=16,
-    vad_filter=True, without_timestamps=False, word_timestamps=False)
-print(json.dumps([dict(start=s.start, end=s.end, text=s.text) for s in segments]))
+reason = None
+try:
+    ctypes.CDLL('libcudnn.so.9')
+    if not get_cuda_device_count(): reason = 'no CUDA device'
+except OSError: reason = 'cuDNN 9 not found'
+if len(sys.argv) == 1: sys.exit()
+with wave.open(sys.argv[1]) as f:
+    audio = np.frombuffer(f.readframes(f.getnframes()), np.int16).astype(np.float32) / 32768
+for device, kind, batch in [('cuda', 'float16', 16), ('cuda', 'int8_float16', 2), ('cpu', 'int8', 1)]:
+    if device == 'cuda' and reason: continue
+    if device == 'cpu' and len(audio) > ${cpuSeconds} * 16000: sys.exit('CPU limit: ' + reason)
+    try:
+        model = WhisperModel(sys.argv[2], device=device, compute_type=kind, cpu_threads=8, local_files_only=True)
+        segments, _ = BatchedInferencePipeline(model=model).transcribe(audio, beam_size=1, batch_size=batch,
+            vad_filter=True, without_timestamps=True, word_timestamps=True)
+        rows = [[round(float(w.start), 2), round(float(w.end), 2), w.word] for s in segments for w in s.words or []]
+        break
+    except RuntimeError:
+        model = None
+        if device == 'cpu': raise
+        if kind != 'float16': reason = 'CUDA failed'
+print(json.dumps(rows))
 `;
+
+// Sentences of roughly 3-10 seconds. Alignment can stretch a word over a pause.
+export function sentences(rows: [number, number, string][]) {
+	const out: Segment[] = [];
+	let current: Segment | undefined;
+	for (const [i, [start, stop, text]] of rows.entries()) {
+		const end = Math.max(start + 0.02, Math.min(stop, start + 2));
+		if (!current) out.push(current = { start, end, text: "", words: [] });
+		current.words!.push([start, text]);
+		current.end = Math.max(current.end, end);
+		const next = rows[i + 1], length = current.end - current.start;
+		if (!next || next[0] - end > 1 || length >= 10 || (length >= 3 && /[.?!\u2026\u3002\uff1f\uff01]["'\u201d\u2019)]*$/.test(text))) current = undefined;
+	}
+	for (const s of out) s.text = s.words!.map(w => w[1]).join("").trim();
+	return out;
+}
 
 // Align the overlapping phrases, not just identical segments. The left
 // transcript may invent a different ending where its audio was cut short.
@@ -377,33 +496,56 @@ interface Engine {
 	backend: string;
 	note?: string;
 	models: string[];
-	preflight?: (signal?: AbortSignal) => Promise<string>;
+	preflight?: (signal?: AbortSignal) => Promise<void>;
 	transcribe: (wav: string, signal?: AbortSignal) => Promise<Segment[]>;
 }
 const filesIn = (cwd: string, pattern: string) => existsSync(cwd) ? globSync(pattern, { cwd }).map(file => join(cwd, file)).filter(existsSync) : [];
+
+// Environments that contain the module, then the default interpreter.
+function pythons(module: string, pin?: string) {
+	if (pin) return [pin];
+	const share = process.env.XDG_DATA_HOME || join(homedir(), ".local/share"), home = homedir();
+	const roots = [join(home, ".venvs"), process.env.UV_TOOL_DIR || join(share, "uv/tools"), join(share, "pipx/venvs"), join(home, ".local/pipx/venvs")];
+	const envs = roots.flatMap(root => filesIn(root, "*")).concat([process.env.VIRTUAL_ENV, process.env.CONDA_PREFIX].filter(dir => dir !== undefined));
+	const found = envs.filter(dir => filesIn(dir, `lib/python*/site-packages/${module}/__init__.py`).length).map(dir => join(dir, "bin/python"));
+	return [...new Set([...found, executable("python3")])].filter(path => path !== undefined);
+}
+
+// CUDA wheels need their own directories on the loader path. One BLAS thread
+// is faster than a spinning pool here, and far faster on a busy machine.
+function pythonEnv(python: string) {
+	const libs = filesIn(join(dirname(python), "../lib"), "python*/site-packages/nvidia/*/lib");
+	return { OPENBLAS_NUM_THREADS: "1", ...(libs.length ? { LD_LIBRARY_PATH: [...libs, process.env.LD_LIBRARY_PATH].filter(Boolean).join(delimiter) } : {}) };
+}
+
 function engines() {
 	const choices: Engine[] = [], missing: string[] = [];
 	const home = homedir();
 	if (process.platform === "linux") {
-		const python = process.env.VIDEO_READ_FASTER_WHISPER_PYTHON ||
-			[".venvs/faster-whisper", ".local/share/uv/tools/faster-whisper"].map(p => join(home, p, "bin/python")).find(existsSync) ||
-			executable("python3");
+		const candidates = pythons("faster_whisper", process.env.VIDEO_READ_FASTER_WHISPER_PYTHON);
 		const modelCaches = [...new Set([
 			process.env.HF_HUB_CACHE,
 			join(process.env.HF_HOME || join(home, ".cache/huggingface"), "hub"),
 			join(home, ".cache/faster-whisper"),
 		].filter((dir): dir is string => Boolean(dir)))];
 		const models = ["mobiuslabsgmbh--faster-whisper-large-v3-turbo", "Systran--faster-whisper-large-v3", "Systran--faster-whisper-base.en"];
-		const model = process.env.VIDEO_READ_FASTER_WHISPER_MODEL || models.flatMap(name =>
-			modelCaches.flatMap(cache => filesIn(join(cache, `models--${name}`, "snapshots"), "*/model.bin"))).map(dirname)[0];
-		if (python && model && existsSync(join(model, "model.bin"))) {
-			const libs = filesIn(join(dirname(python), "../lib"), "python*/site-packages/nvidia/*/lib");
-			const env = libs.length ? { LD_LIBRARY_PATH: [...libs, process.env.LD_LIBRARY_PATH].filter(Boolean).join(delimiter) } : {};
-			const check = "from faster_whisper import WhisperModel, BatchedInferencePipeline\nimport ctypes\nctypes.CDLL('libcudnn.so.9')";
-			choices.push({ backend: "faster-whisper-cuda", models: [join(model, "model.bin")],
-				preflight: signal => run(python, ["-I", "-c", check], "CUDA preflight", signal, 30_000, { env }),
-				transcribe: async (wav, signal) => JSON.parse(await run(python, ["-I", "-c", fasterWhisper, wav, model], "CUDA ASR", signal, 600_000, { env })) });
-		} else if (python) missing.push("Local faster-whisper model not found. Set VIDEO_READ_FASTER_WHISPER_MODEL to a directory containing model.bin.");
+		const model = process.env.VIDEO_READ_FASTER_WHISPER_MODEL || [...models, "*faster*whisper*"].flatMap(name =>
+			modelCaches.flatMap(cache => filesIn(cache, `models--${name}/snapshots/*/model.bin`))).map(dirname)[0];
+		if (candidates.length && model && existsSync(join(model, "model.bin"))) {
+			let python = candidates[0];
+			const infer = (args: string[], timeout: number, signal?: AbortSignal) =>
+				run(python, ["-I", "-c", fasterWhisper, ...args], "faster-whisper", signal, timeout, { env: pythonEnv(python), threads: 8 });
+			choices.push({ backend: "faster-whisper", models: [join(model, "model.bin")],
+				async preflight(signal) {
+					let first: unknown;
+					for (python of candidates) {
+						try { await infer([], 30_000, signal); return; }
+						catch (err) { signal?.throwIfAborted(); first ??= err; }
+					}
+					throw first;
+				},
+				transcribe: async (wav, signal) => sentences(JSON.parse(await infer([wav, model], 600_000, signal))) });
+		} else if (candidates.length) missing.push("Local faster-whisper model not found. Set VIDEO_READ_FASTER_WHISPER_MODEL to a directory containing model.bin.");
 		else if (model) missing.push("Python not found. Set VIDEO_READ_FASTER_WHISPER_PYTHON.");
 	}
 	const cli = process.env.WHISPER_CLI || executable("whisper-cli");
@@ -435,6 +577,14 @@ function intelligible(text: string) {
 	return /[\p{L}\p{N}]/u.test(withoutCues);
 }
 
+// With word times, trim a cached segment instead of transcribing the slice again.
+function clip(s: Segment, start: number, stop: number): Segment {
+	if (!s.words || (s.start >= start && s.end <= stop)) return s;
+	const inside = s.words.filter(([t]) => t >= start && t < stop);
+	const next = s.words.find(([t]) => t >= stop);
+	return { start: inside[0]?.[0] ?? start, end: Math.min(stop, next?.[0] ?? s.end), text: inside.map(w => w[1]).join("").trim(), words: inside };
+}
+
 const validSegment = (s: Segment) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start && typeof s.text === "string";
 export async function searchVideoSpeech(opts: Search & { stream?: number }): Promise<SpeechResult> {
 	validate(opts);
@@ -444,7 +594,7 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 	const { choices, missing } = engines();
 	const indexes = choices.map(engine => {
 		// Key both candidate models so warm reads need no language probe.
-		const version = ["speech-v4-vad", stream, engine.backend, ...engine.models.map(path => {
+		const version = ["speech-v5-words", stream, engine.backend, ...engine.models.map(path => {
 			const { size, mtimeMs } = statSync(path);
 			return [path, size, mtimeMs];
 		})];
@@ -469,7 +619,7 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 		const rows = cached(full, validSegment);
 		if (!rows) continue;
 		const stop = end ?? Infinity;
-		const selected = rows.filter(s => s.start < stop && s.end > start);
+		const selected = rows.filter(s => s.start < stop && s.end > start).map(s => clip(s, start, stop)).filter(s => s.text);
 		const whole = (s: Segment) => s.start >= start && s.end <= stop;
 		if (selected.every(whole)) return result(engine, selected, true);
 		// No word offsets: transcribe the slice. If that fails, keep the true
@@ -508,7 +658,9 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 				let segments: Segment[];
 				try {
 					segments = (await engine.transcribe(wav, signal)).map(s => ({ start: start + Math.max(0, s.start),
-						end: Math.min(end ?? Infinity, start + s.end), text: s.text.trim() })).filter(s => validSegment(s) && intelligible(s.text));
+						end: Math.min(end ?? Infinity, start + s.end), text: s.text.trim(),
+						...(s.words && { words: s.words.map(([t, word]): Word => [Number((start + t).toFixed(2)), word]) }),
+					})).filter(s => validSegment(s) && intelligible(s.text));
 				} catch (err) { failed(err); continue; }
 				signal?.throwIfAborted();
 				save(engine.path, segments);
@@ -523,7 +675,7 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 	}
 	return { hits: [], totalSegments: 0, backend: "unavailable", cached: false,
 		unavailable: failures.join("; ") || missing.join(" ") ||
-			"Install whisper-cli and set VIDEO_READ_WHISPER_MODEL to a local GGML model, or configure faster-whisper CUDA." };
+			"Install whisper-cli and set VIDEO_READ_WHISPER_MODEL to a local GGML model, or install faster-whisper." };
 }
 
 const visionSource = `
@@ -563,7 +715,8 @@ async function vision(signal?: AbortSignal) {
 
 // Rolling six-second sums suppress I-frame spikes. Low-motion runs tend to
 // contain slates; sustained high bitrate catches cuts and detailed objects.
-function candidates(start: number, end: number, count: number, seconds: number[]) {
+// Move a target to a keyframe only where that can't leave the scene it was chosen for.
+function candidates(start: number, end: number, count: number, seconds: number[], keys: number[]) {
 	const windows: { t: number; size: number }[] = [];
 	let sum = 0;
 	for (let i = 0; i < seconds.length; i++) {
@@ -575,9 +728,26 @@ function candidates(start: number, end: number, count: number, seconds: number[]
 	const ranked = windows.sort((a, b) => a.size - b.size).map(w => w.t);
 	const times = pickDistinct(ranked, Math.min(Math.floor(count / 2), Math.floor((end - start) / 24)), overlap);
 	pickDistinct(ranked.reverse(), times.length + Math.floor(count / 4), overlap, times);
-	const remaining = count - times.length;
-	for (let i = 0; i < remaining; i++) times.push(start + (i + 0.5) * (end - start) / remaining);
-	return times.sort((a, b) => a - b);
+	const remaining = count - times.length, step = (end - start) / remaining;
+	const snapped = times.map(t => nearest(keys, t, 0.5));
+	for (let i = 0; i < remaining; i++) snapped.push(nearest(keys, start + (i + 0.5) * step, Math.min(3, step / 2)));
+	return [...new Set(snapped)].sort((a, b) => a - b);
+}
+
+function nearest(keys: number[], t: number, within: number) {
+	const i = keys.findIndex(k => k >= t);
+	const key = [keys[i - 1], keys[i < 0 ? keys.length - 1 : i]].reduce((a, b) => Math.abs(a - t) <= Math.abs(b - t) ? a : b, Infinity);
+	return Math.abs(key - t) < within ? key : t;
+}
+
+async function readTargets(path: string, meta: VideoMeta, times: number[], keys: number[], end: number, signal?: AbortSignal) {
+	const known = new Set(keys), { width, height } = meta;
+	const size = { maxEdge: Math.max(1, Math.min(1280, Math.floor(720 * Math.max(width, height) / height))) };
+	const [fast, sought] = await Promise.all([
+		readKeyframes(path, meta, times.filter(t => known.has(t)), keys.length, end, size, signal),
+		readSparseJpegs(path, meta, times.filter(t => !known.has(t)), end, { ...size, horizon: 2 }, signal),
+	]);
+	return fast.concat(sought).sort((a, b) => a.timestamp - b.timestamp);
 }
 
 async function extract(opts: Search & { meta?: VideoMeta }, count: number) {
@@ -587,13 +757,12 @@ async function extract(opts: Search & { meta?: VideoMeta }, count: number) {
 	const end = Math.min(opts.end ?? Infinity, meta.duration ?? Infinity);
 	if (!Number.isFinite(end) || end - start > 86400) throw new VideoError("Set an OCR search interval of at most 24 hours");
 	if (end <= start) return [];
-	const bins = end - start >= 24 && count >= 3 ? await packetBins(file, meta, { start, end }, signal).catch(() => {
+	const { timeline, keys } = end - start >= 24 && count >= 3 ? await packetScan(file, meta, { start, end }, signal).catch(() => {
 		signal?.throwIfAborted();
-		return []; // Uniform coverage without packet stats.
-	}) : [];
-	const times = candidates(start, end, count, bins.slice(0, Math.floor(end - start)).map(b => b.bytes));
-	const maxEdge = Math.max(1, Math.min(1280, Math.floor(720 * Math.max(meta.width, meta.height) / meta.height)));
-	return readSparseJpegs(file, meta, [...new Set(times)], end, { maxEdge, horizon: 2 }, signal);
+		return { timeline: [], keys: [] }; // Uniform coverage without packet stats.
+	}) : { timeline: [], keys: [] };
+	const times = candidates(start, end, count, timeline.slice(0, Math.floor(end - start)).map(b => b.bytes), keys);
+	return readTargets(file, meta, times, keys, end, signal);
 }
 
 function textScorer(query: string) {
@@ -621,23 +790,26 @@ function textScorer(query: string) {
 }
 
 function textHits(cards: Card[], query: string, limit: number) {
-	const scorers = alternatives(query).map(textScorer);
-	const results: TextResult["hits"] = [];
+	const queries = alternatives(query), scorers = queries.map(textScorer);
+	const results: (Card & { score: number })[] = [];
 	const seen = new Set<string>();
 	for (const card of cards) {
 		const tokens = words(card.text), joined = tokens.join("");
 		if (!joined || seen.has(joined)) continue;
 		seen.add(joined);
 		const score = Math.max(0, ...scorers.map(score => score(tokens, joined)));
-		if (score) results.push({ ...card, source: "ocr", score });
+		if (score) results.push({ ...card, score });
 	}
 	results.sort((a,b) => b.score - a.score || a.pts - b.pts);
-	return query.includes("|") ? pickDistinct(results, limit, (a,b) => a.pts === b.pts) : results.slice(0, limit);
+	const top = query.includes("|") ? pickDistinct(results, limit, (a,b) => a.pts === b.pts) : results.slice(0, limit);
+	return top.map(hit => ({ ...hit, source: "ocr" as const, snippet: excerpt(hit.text, queries).snippet }));
 }
 
-async function recognize(bin: string, swift: boolean, frames: { jpeg: string }[], signal?: AbortSignal) {
+// Line backends read one base64 JPEG and print one JSON array of strings per line.
+interface Ocr { backend: string; version: unknown; bin: string; args: string[]; shards: number; lines: boolean; warm?: boolean; startMs?: number; env?: NodeJS.ProcessEnv }
+async function recognize({ bin, args, shards, lines, warm: prime, env }: Ocr, frames: { jpeg: string }[], signal?: AbortSignal) {
 	if (!frames.length) return [];
-	const dir = swift ? undefined : mkdtempSync(join(directory(), "ocr-"));
+	const dir = lines ? undefined : mkdtempSync(join(directory(), "ocr-"));
 	try {
 		async function batch(first: number, end: number, stop?: AbortSignal) {
 			const chunk = frames.slice(first, end);
@@ -647,39 +819,129 @@ async function recognize(bin: string, swift: boolean, frames: { jpeg: string }[]
 				writeFileSync(path, jpeg, "base64");
 				return path;
 			}).join("\n") + "\n";
-			const out = await run(bin, swift ? [] : ["stdin", "stdout", "--psm", "11"], "OCR", stop, 90_000, { input });
+			const out = await run(bin, args, "OCR", stop, 90_000, { input, env });
 			// Form feeds separate pages, including blank first/last pages. Never trim them.
-			const texts: string[] = swift ? (out.trim() ? out.trim().split("\n").map(line => JSON.parse(line).join(" ")) : []) : out.split("\f");
+			const texts: string[] = lines ? (out.trim() ? out.trim().split("\n").map(line => JSON.parse(line).join(" ")) : []) : out.split("\f");
 			if (texts.length !== chunk.length) throw new VideoError("Incomplete OCR index");
 			return texts;
 		}
 		// Cold Vision model initialization contends across processes. Start one before sharding.
-		const warm = swift ? await batch(0, 1, signal) : [];
-		const n = Math.min(swift ? 4 : 5, frames.length - warm.length);
+		const warm = prime ? await batch(0, 1, signal) : [];
+		const n = Math.min(shards, frames.length - warm.length);
 		const edge = (i: number) => warm.length + Math.floor(i * (frames.length - warm.length) / n);
 		const chunks = await videoPool(n, 5, signal, (i, stop) => batch(edge(i), edge(i+1), stop), 90_000);
 		return warm.concat(...chunks);
 	} finally { if (dir) rmSync(dir, { recursive: true, force: true }); }
 }
 
+// Optional PP-OCR through RapidOCR. It reads text over video that Tesseract
+// misses, plus accented Latin, Chinese and Japanese, but dense screens need a GPU.
+const rapidSource = `
+import base64, ctypes, json, sys
+import cv2, numpy as np, onnxruntime
+from rapidocr import RapidOCR
+cuda = 'CUDAExecutionProvider' in onnxruntime.get_available_providers()
+try: ctypes.CDLL('libcudnn.so.9')
+except OSError: cuda = False
+cv2.setNumThreads(1)
+engine = RapidOCR(params={'Global.use_cls': False, 'Global.log_level': 'critical', 'Rec.rec_batch_num': 16,
+    'Det.limit_type': 'max', 'Det.limit_side_len': 1280 if cuda else 960,
+    'EngineConfig.onnxruntime.use_cuda': cuda, 'EngineConfig.onnxruntime.intra_op_num_threads': 1 if cuda else 4})
+if sys.argv[1:] == ['check']: sys.exit(print('cuda' if cuda else 'cpu'))
+for line in sys.stdin:
+    result = engine(cv2.imdecode(np.frombuffer(base64.b64decode(line), np.uint8), cv2.IMREAD_COLOR))
+    print(json.dumps(list(result.txts or [])))
+`;
+const rapidHash = createHash("sha256").update(rapidSource).digest("hex").slice(0, 16);
+
+async function ocrBackends(signal?: AbortSignal) {
+	if (process.platform === "darwin") {
+		const bin = await vision(signal);
+		if (bin) return [{ backend: "vision", version: visionHash, bin, args: [], shards: 4, lines: true, warm: true }];
+	}
+	const out: Ocr[] = [], bin = executable("tesseract"), pin = process.env.VIDEO_READ_OCR_PYTHON;
+	const python = process.platform === "linux" || pin ? pythons("rapidocr", pin).find(path => pin || path !== executable("python3")) : undefined;
+	if (python) out.push({ backend: "rapidocr", version: rapidHash, bin: python, args: ["-I", "-c", rapidSource], shards: 3, lines: true, startMs: 2000,
+		// Weights ship in the wheel. Never let a missing file become a download.
+		env: { ...pythonEnv(python), HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9" } });
+	if (bin) out.push({ backend: "tesseract", version: [statSync(bin).mtimeMs, process.env.VIDEO_READ_TESSERACT_LANG],
+		bin, args: ["stdin", "stdout", "--psm", "11", ...(process.env.VIDEO_READ_TESSERACT_LANG ? ["-l", process.env.VIDEO_READ_TESSERACT_LANG] : [])], shards: 5, lines: false });
+	return out;
+}
+
+// On a miss, spend a bounded time looking at more of the video. Keyframes cost
+// about 1 ms each to decode, against tens of ms to seek anywhere else.
+const ocrMs = new Map<string, number>(); // Measured cost per frame, by index.
+const deepFrames = 384, deepSeeks = 96, deepMs = 8000;
+async function deepen(ocr: Ocr, opts: Search & { meta: VideoMeta; end: number }, cards: Card[], frameMs: number) {
+	const deadline = performance.now() + deepMs - (ocr.startMs ?? 0);
+	const { signal, start = 0, end, meta } = opts, file = resolve(opts.file);
+	const { keys } = await packetScan(file, meta, { start, end }, signal);
+	const count = Math.min(deepFrames, Math.floor(end - start), Math.floor((deadline - performance.now()) / frameMs));
+	if (count < 1) return;
+	const near = (t: number) => cards.some(c => Math.abs(c.pts - t) < 0.5), picked: number[] = [], gaps: number[] = [];
+	for (let i = 0, k = 0; i < count; i++) {
+		const middle = start + (i + 0.5) * (end - start) / count, stop = start + (i + 1) * (end - start) / count;
+		let key: number | undefined;
+		for (; keys[k] < stop; k++) if (key === undefined || Math.abs(keys[k] - middle) < Math.abs(key - middle)) key = keys[k];
+		if (!near(key ?? middle)) (key === undefined ? gaps : picked).push(key ?? middle);
+	}
+	const n = Math.min(gaps.length, deepSeeks);
+	const times = picked.concat(Array.from({ length: n }, (_, i) => gaps[Math.floor((i + 0.5) * gaps.length / n)])).sort((a, b) => a - b);
+	return index(ocr, await readTargets(file, meta, times, keys, end, signal), signal);
+}
+
+async function index(ocr: Ocr, frames: Awaited<ReturnType<typeof extract>>, signal?: AbortSignal): Promise<Card[]> {
+	const texts = await recognize(ocr, frames, signal);
+	return frames.map((f, i) => ({ pts: f.timestamp, text: texts[i].replace(/\s+/g, " ").trim().slice(0, 16384) }));
+}
+
 export async function searchVideoText(opts: Search & { maxCandidates?: number; meta?: VideoMeta }): Promise<TextResult> {
 	validate(opts);
 	const { signal, maxCandidates = 64, limit = 8 } = opts;
+	let frames: Awaited<ReturnType<typeof extract>> | undefined;
 	if (!Number.isSafeInteger(maxCandidates) || maxCandidates < 1 || maxCandidates > 256) throw new VideoError("Invalid OCR candidate budget");
-	const swift = process.platform === "darwin" ? await vision(signal) : undefined;
-	const bin = swift || executable("tesseract");
-	const backend = swift ? "vision" : "tesseract";
-	if (!bin) return { hits: [], indexedFrames: 0, cached: false, backend: "unavailable",
+	const backends = await ocrBackends(signal);
+	if (!backends.length) return { hits: [], indexedFrames: 0, cached: false, backend: "unavailable",
 		unavailable: "Install macOS Command Line Tools for Vision OCR or install tesseract." };
-	const path = cachePath(opts, ["ocr-v4", "first-playable-video", maxCandidates, backend, swift ? visionHash : statSync(bin).mtimeMs]);
-	const existing = cached<Card>(path, c => Number.isFinite(c.pts) && typeof c.text === "string");
-	let cards = existing;
-	if (!cards) {
-		const frames = await extract(opts, maxCandidates);
-		const texts = await recognize(bin, !!swift, frames, signal);
-		cards = frames.map((f, i) => ({ pts: f.timestamp, text: texts[i].replace(/\s+/g, " ").trim().slice(0, 2048) }));
-		signal?.throwIfAborted();
-		save(path, cards);
+	const indexes = backends.map(ocr => {
+		const path = (...depth: string[]) => cachePath(opts, ["ocr-v5", "first-playable-video", maxCandidates, ocr.backend, ocr.version, ...depth]);
+		return { ocr, path: path(), deep: path("deep") };
+	});
+	const valid = (c: Card) => Number.isFinite(c.pts) && typeof c.text === "string";
+	const show = (backend: string, cards: Card[], cached: boolean) => ({ hits: textHits(cards, opts.query, limit), indexedFrames: cards.length, backend, cached });
+	const searchable = alternatives(opts.query).some(q => words(q).length);
+	const found = (cards: Card[]) => !searchable || textHits(cards, opts.query, 1).some(h => h.score >= 0.8);
+	for (const { ocr, deep } of indexes) {
+		const cards = cached(deep, valid);
+		if (cards) return show(ocr.backend, cards, true);
 	}
-	return { hits: textHits(cards, opts.query, limit), indexedFrames: cards.length, backend, cached: !!existing };
+	let failure: unknown;
+	const warm = indexes.find(({ path }) => existsSync(path));
+	for (const { ocr, path, deep } of warm ? [warm, ...indexes.filter(i => i !== warm)] : indexes) {
+		let cards = cached(path, valid);
+		const existing = !!cards;
+		try {
+			if (!cards) {
+				if (ocr.backend === "rapidocr" && !process.env.VIDEO_READ_OCR_PYTHON && backends.length > 1 &&
+					!/^cuda/m.test(await run(ocr.bin, [...ocr.args, "check"], "OCR", signal, 30_000, { env: ocr.env }))) continue;
+				frames ??= await extract(opts, maxCandidates);
+				const start = performance.now();
+				cards = await index(ocr, frames, signal);
+				ocrMs.set(path, Math.max(10, (performance.now() - start - (ocr.startMs ?? 0)) / Math.max(1, frames.length)));
+				signal?.throwIfAborted();
+				save(path, cards);
+			}
+		} catch (err) { signal?.throwIfAborted(); failure = err; continue; }
+		if (opts.maxCandidates !== undefined || found(cards)) return show(ocr.backend, cards, existing);
+		const meta = opts.meta ?? await probeVideo(resolve(opts.file), signal);
+		const more = await deepen(ocr, { ...opts, meta, end: Math.min(opts.end ?? Infinity, meta.duration ?? Infinity) }, cards, ocrMs.get(path) ?? 60)
+			.catch((): Card[] => { signal?.throwIfAborted(); return []; }); // Keep the first index, and don't stall again.
+		if (more) {
+			cards = cards.concat(more).sort((a, b) => a.pts - b.pts);
+			save(deep, cards);
+		}
+		return show(ocr.backend, cards, existing && !more?.length);
+	}
+	throw failure;
 }

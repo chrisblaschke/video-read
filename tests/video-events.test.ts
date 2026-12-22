@@ -84,3 +84,32 @@ test("invalid budgets and private cancellation reasons are rejected before decod
     await assert.rejects(analyze(path, meta, {}, signal), { name: "AbortError", message: "Video read cancelled" });
   }
 });
+
+async function clip(t: TestContext, args: string[]) {
+  const dir = mkdtempSync(join(tmpdir(), "pi-events-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "clip.mkv");
+  execFileSync("ffmpeg", ["-v", "error", ...args, path], { timeout: 20000 });
+  return { path, meta: await probeVideo(path) };
+}
+
+test("a window finds the same onsets as the whole file, up to both edges", async t => {
+  const { path, meta } = await clip(t, ["-f", "lavfi", "-i", "color=s=32x32:r=4:d=6", "-f", "lavfi", "-i",
+    "aevalsrc='0.8*sin(1600*PI*t)*between(mod(t,1),0.008,0.03)':s=16000:d=6", "-c:v", "ffv1", "-c:a", "pcm_s16le"]);
+  const whole = (await analyzeAudioEvents(path, meta)).events.map(e => e.time);
+  assert.ok(whole.length >= 5);
+  for (const [start, end] of [[2, 4], [1, 3.012]]) {
+    const { events } = await analyzeAudioEvents(path, meta, { start, end });
+    assert.deepEqual(events.map(e => e.time), whole.filter(t => t >= start && t < end));
+    assert.ok(events.some(e => e.time < start + 0.015));
+  }
+});
+
+test("a brief change in a still scene outranks periodic keyframes", async t => {
+  const { path, meta } = await clip(t, ["-f", "lavfi", "-i",
+    "mandelbrot=s=320x180:r=10:end_scale=0.3,trim=end_frame=1,loop=600:1:0,setpts=N/10/TB,drawbox=x=40:y=40:w=30:h=20:c=red:t=fill:enable='between(n,372,374)'",
+    "-t", "60", "-c:v", "libx264", "-g", "20", "-preset", "veryfast"]);
+  const { highMotionWindows } = await analyzePacketStats(path, meta, { limit: 12, minSpacing: 1 });
+  assert.ok(highMotionWindows.some(w => w.start === 37), JSON.stringify(highMotionWindows.map(w => w.start)));
+  assert.equal(highMotionWindows.length, 12);
+});

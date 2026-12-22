@@ -521,7 +521,7 @@ test("long intervals default to packet analysis and share a single frame allowan
   const { ctx, run, media } = fixture(t);
   const file = join(ctx.cwd, "long.mkv");
   execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=s=16x16:r=1:d=610", "-c:v", "ffv1", file]);
-  await assert.rejects(run({ file, mode: "events", dense: true }), /requires audio events/);
+  assert.match((await run({ file, mode: "events", dense: true })).content[0].text, /dense: 50 ms.*\nNo audio track/);
   const packet = (await run({ file, mode: "events" })).content[0].text;
   assert.match(packet, /Packet-size/);
   assert.doesNotMatch(packet, /Acoustic|No audio track/);
