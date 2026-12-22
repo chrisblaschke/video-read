@@ -123,6 +123,21 @@ The first read includes duration, dimensions, frame rate and audio track count. 
 
 ## Verified benchmarks
 
+### v4.2.0
+
+Against v4.1 on two public benchmark samples, both versions running at the same time with GPT-6.3 Astra High:
+
+| Sample | v4.1 | v4.2 | Cost per question | Time per question |
+|---|---|---|---|---|
+| LVBench, 36 questions | 32 | 33 | $0.104 → $0.111 | 30.4 → 28.8 s |
+| Video-MME-v2, 48 questions | 44 | 45 | $0.082 → $0.077 | 28.8 → 26.1 s |
+
+v4.2 got three questions right that v4.1 missed, and missed one that v4.1 got. Two more out of 84 is within chance, so read this as no loss in accuracy at the same cost, with fewer failed tool calls (8 down to 1). We ran it on the last test build. The release then changed how brief changes are ranked, fixed errors found in review and raised the frame allowance from 192 to 288. We checked the release itself on the clips below.
+
+On our own [36 generated clips](bench/README.md), v4.2.0 answered 36. Astra with a plain FFmpeg shell also got 36, at twice the calls and more than twice the cost. OpenAI's own Video Understanding app got 28, or 32 with a higher call limit. The previous release answered 33. We fixed v4.2.0 after seeing those misses, so read that as a regression check, not a ranking.
+
+### Earlier versions
+
 The question-answering runs used GPT-6.3 Astra High. Costs are API-equivalent token estimates, not subscription charges.
 
 ### Same-input comparison: `owned-av-18`

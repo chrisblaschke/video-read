@@ -46,6 +46,7 @@ Every system gets the same file, question and instructions, 600 seconds and 40 t
 | `shell` | A shell with FFmpeg, Tesseract, Python and Whisper large-v3-turbo on the GPU, plus an image viewer. No network, and no view of this repository |
 | `claude-video` | The same shell with the [claude-video](https://github.com/bradautomates/claude-video) `/watch` skill, local engine, WhisperX large-v3-turbo |
 | `crv` | [claude-real-video](https://github.com/HUANGCHIHHUNGLeo/claude-real-video)'s MCP tools, with its `turbo` transcripts. Its audio clips reach the model |
+| `openai` | OpenAI's Video Understanding app in Codex CLI 0.179.0, with the shell and every other tool off. It uploads the clip to OpenAI. This is not the `video_read` tool in OpenAI's API, which needs a paid key |
 | `gemini` | Gemini 4 Neon at high effort, watching through the Antigravity CLI's own file reader, which plays video with sound at up to 24 fps |
 
 The extra arms need settings, listed where they are used in [`run.py`](run.py).
@@ -58,29 +59,36 @@ One trial per clip and system. `report` prints your own runs beside these, which
 
 | System | Correct | Median time | Tool calls | Cost per question* |
 |---|---|---|---|---|
+| `video_read@v4.2.0`† | 36/36 | 30 s | 4.3 | $0.08 |
 | `shell` | 36/36 | 30 s | 7.8 | $0.18 |
 | `claude-video` | 36/36 | 49 s | 8.1 | $0.16 |
 | `video_read@db47bdc` | 33/36 | 20 s | 4.5 | $0.09 |
 | `crv` | 31/36 | 51 s | 13.3 | $0.11 |
+| `openai`‡ | 28/36 | 45 s | 17.6 | $0.12 |
 | `uniform` | 26/36 | 28 s | 0 | $0.67 |
 | `gemini` | 26/36 | 60 s | 9.2 | not reported |
 
 \* At API list prices. The runs used a subscription.
 
-**Where others beat `video_read@db47bdc`**
+† Run on 22 December. **This row isn't a fair test of v4.2.0.** Its changes were made after seeing which clips `db47bdc` missed or was slow on, and two HDR clips were used to correct its colors. We tuned the search for brief changes on separate practice clips, not on these. The other rows are first attempts.
+
+‡ Also run on 22 December. Its cost includes Codex's own instructions, which the other rows don't have.
+
+**Where others beat `video_read@db47bdc`**, each since addressed in v4.2.0 except the last
 
 - `color_hlg`: it shows HLG frames without converting them, so the model picked the washed-out colour, twice in two trials. `shell` and `claude-video` got it right by reading raw pixels and converting them by hand.
 - `box_ts`, `box_gif`: it refuses both formats. Plain FFmpeg reads them.
 - `flash_toast`, `flash_beacon`: it got both right, but took 98 s and 127 s against 30 s and 27 s for `shell`. Nothing in the tool points at a brief silent change in the picture, so the model searches by trial and error. `shell` compares frames in a few lines of Python. claude-real-video's list of changed frames held the toast on the first call.
 - `count_jacks`, `order_kitchen`: also correct, but two to three times as slow as `shell`.
 
-**Where it leads.** It has the lowest cost and time, at about half of `shell`'s calls and cost. It measured all three sound offsets exactly in 3 calls, where `crv` got one, and `uniform` and `gemini` none.
+**Where it leads.** `db47bdc` has the lowest cost and time, at about half of `shell`'s calls and cost. It measured all three sound offsets exactly in 3 calls, where `crv` got one, and `uniform` and `gemini` none.
 
 **Read the losses with care**
 
 - Gemini's reader sends nothing for files over about 20 MB and doesn't say so. Three of its misses are such files. With those clips shrunk to 10 MB it got two of them. Another two misses are formats its reader can't play.
 - Five misses hit the 40-call limit. With 150 calls allowed, `crv` got both of its two (`flash_beacon`, `sync_early`) and `gemini` still missed its three (`sync_*`). `crv` also missed `sync_track`, which it had got before, so its sync answers are partly luck.
-- The set separates tools less than we hoped. Astra with only a shell gets everything, and 21 of 36 clips were right for all six systems. Use it to catch broken formats, wrong timing and slow searches, not to rank good tools by a point or two.
+- `openai` missed five clips at the 40-call limit, because each call returns at most 12 frames or 10 seconds of sound. With 150 calls allowed it got four of them, for 32, and still missed `flash_card`. The other misses are `color_hlg` (washed-out colors, as in `db47bdc`), `box_gif` (it takes only MP4 and WebM) and `box_mov` (it can't choose an audio track).
+- The set separates tools less than we hoped. Astra with only a shell gets everything, and 21 of 36 clips were right for the first six systems we ran. Use it to catch broken formats, wrong timing and slow searches, not to rank good tools by a point or two.
 - One trial each can't show a small difference. 33 against 36 has a sign test p of 0.25.
 - The clips are drawn, not filmed. Real footage has noise, camera motion and clutter that these lack.
 - We wrote both the tool and the questions. Other systems' setups were checked on a separate practice clip, but their authors might do better.

@@ -4,7 +4,7 @@
 """Run systems on the clips and compare them. See README.md.
 
 uv run bench/run.py video_read@HEAD                     test a commit, branch or checkout path
-uv run bench/run.py uniform shell claude-video crv gemini
+uv run bench/run.py uniform shell claude-video crv gemini openai
 uv run bench/run.py report [ARM ...]                    print the tables
 
 Finished trials are skipped, so rerun the same command after an interruption.
@@ -32,6 +32,7 @@ HINTS = {
     "shell": "Inspect it with shell and view_image. The shell has ffmpeg, ffprobe, tesseract (English), python3 with numpy and Pillow, and whisper (timed transcripts, see whisper --help).",
     "claude-video": "Inspect it with the /watch skill: read {skill}/SKILL.md with shell first. SKILL_DIR is {skill}. Setup is done, with the local engine and WhisperX. View frames with view_image.",
     "crv": "Inspect it with the claude-real-video tools.",
+    "openai": "Inspect it with the Video Understanding tools. No other tool can open it.",
     "gemini": "Watch it with read_file, as often as you need: set VideoOptions to choose the time range, FPS, resolution, sound and transcript. No other tool works here. The video is {seconds} s long.",
 }
 
@@ -95,6 +96,13 @@ def command(arm, work, clip, case, out):
         env |= {"AGY_ACP_FORCE_FILE_STORAGE": "1", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
         prompt = f"{SYSTEM.format(hint=hint.format(seconds=case['seconds']))}\n\nVideo file: {work / clip}\n{case['question']}"
         return ["node", str(HERE / "arms/gemini.mjs"), ENV.get("BENCH_GEMINI_MODEL", "gemini-4-neon"), prompt], env
+    if name == "openai":  # OpenAI's own viewer. The API's video_read isn't on a ChatGPT subscription, but Codex has this app
+        off = "shell_tool unified_exec view_image multi_agent image_generation browser_use computer_use in_app_browser goals plugins hooks".split()
+        config = {"model_reasoning_effort": EFFORT, "web_search": "disabled", "project_doc_max_bytes": 0, "approval_policy": "never",
+            "apps._default.enabled": False, "apps.connector_openai_video_tool.enabled": True}
+        return ["codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "-s", "read-only", "-C", str(work),
+            "-m", MODEL, *(x for k, v in config.items() for x in ("-c", f"{k}={json.dumps(v)}")), *(x for f in off for x in ("--disable", f)),
+            f"{SYSTEM.format(hint=hint)}\n\nVideo file: {work / clip}\n{case['question']}"], env
     if name == "video_read":
         ext, tools = out / "src" / ref / "src/index.ts", "video_read"
     elif name == "shell":
@@ -162,6 +170,18 @@ def trial(arm, case, n, media, out):
                     error = "provider: " + str(m.get("errorMessage"))[:300]
                 elif error and error.startswith("provider"):
                     error = None  # Pi retried and got through
+            elif kind == "item.started" and e["item"]["type"] == "mcp_tool_call":
+                calls.append(e["item"]["arguments"])
+                if len(calls) > CALLS:
+                    stop("too many tool calls")
+                    break
+            elif kind == "item.completed" and e["item"]["type"] == "agent_message":
+                text = e["item"]["text"]
+            elif kind == "turn.completed":
+                u = e["usage"]
+                usage = dict(input=u["input_tokens"] - u["cached_input_tokens"], cacheRead=u["cached_input_tokens"], cacheWrite=0, output=u["output_tokens"])
+            elif kind == "turn.failed":
+                error = "provider: " + str(e.get("error"))[:300]
             elif "answer" in e:
                 text, u = e["answer"], e["usage"]
                 usage = dict(input=u["inputTokens"], cacheRead=u.get("cachedReadTokens", 0), cacheWrite=0, output=u["outputTokens"])
