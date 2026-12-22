@@ -28,23 +28,29 @@ export const videoInput = [
 export const cancelled = () => new DOMException("Video read cancelled", "AbortError");
 
 export function runVideoTool(tool: "ffprobe" | "ffmpeg", args: string[], signal?: AbortSignal,
-	options: { stdin?: Buffer; maxBuffer?: number; failure?: string } = {}) {
+	options: { stdin?: Buffer; maxBuffer?: number; failure?: string; enough?: (chunk: string) => boolean } = {}) {
 	return new Promise<{ stdout: Buffer; stderr: Buffer }>((resolve, reject) => {
 		if (signal?.aborted) return reject(cancelled());
 		const probe = tool === "ffprobe";
+		let stopped = false;
 		const child = execFile(process.env[tool.toUpperCase()] || tool, ["-v", "quiet", ...args], {
 			encoding: "buffer", signal, timeout: probe ? 10_000 : 30_000, killSignal: "SIGKILL",
 			maxBuffer: options.maxBuffer ?? (probe ? 256 * 1024 : 6 * 1024 * 1024 * 3 / 4),
 		}, (err, stdout, stderr) => {
 			// Node's original error includes argv and may include private filenames.
 			if (signal?.aborted) return reject(cancelled());
-			if (!err) return resolve({ stdout, stderr });
+			if (!err || stopped) return resolve({ stdout, stderr });
 			if (err.code === "ENOENT") return reject(new VideoError(`Install ${tool} to read video`));
 			if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
 				return reject(new VideoError(probe ? "Video metadata too large" : "Video frames too large; reduce the interval, fps or maxEdge"));
 			}
 			if (err.killed) return reject(new VideoError("Video read timed out; try a shorter interval"));
 			reject(new VideoError(options.failure ?? (probe ? "Cannot probe video; expected MP4/MOV, Matroska/WebM or AVI" : "Cannot decode video frames (requires FFmpeg 6+)")));
+		});
+		if (options.enough) child.stdout?.on("data", chunk => {
+			if (stopped || !options.enough!(chunk.toString())) return;
+			stopped = true;
+			child.kill("SIGKILL");
 		});
 		// Early exit can close the pipe first. Report the redacted process error.
 		child.stdin?.on("error", () => {}).end(options.stdin);
@@ -224,12 +230,15 @@ export function printTime(seconds: number, digits = 3) {
 // Slides and screen recordings can hold one picture for minutes. When a window starts
 // inside such a hold, say when that picture appeared instead of looking empty.
 export async function heldSince(path: string, meta: VideoMeta, start: number, signal?: AbortSignal) {
-	// Packets come in decode order: a later reference frame precedes the B-frames shown before it.
-	const at = start + meta.origin;
-	const { stdout } = await runVideoTool("ffprobe", [...videoInput, "-select_streams", String(meta.streamIndex),
-		"-read_intervals", `${ffmpegTime(at)}%${ffmpegTime(at + 120)}`, "-show_entries", "packet=pts", "-of", "csv=p=0", "-i", path], signal);
 	const { boundary, seconds } = videoClock(meta), zero = boundary(0), first = boundary(start);
-	const earlier = [...stdout.toString().matchAll(/^-?\d+/gm)].map(([pts]) => Number(pts)).filter(pts => pts >= zero && pts < first);
+	const parse = (text: string) => [...text.matchAll(/^(-?\d+)\D*\n/gm)].map(([, pts]) => Number(pts));
+	// Packets come in decode order, so a later reference frame precedes the B-frames shown before it.
+	// 64 packets past the start is beyond any codec's reordering. An open-ended interval can print nothing.
+	let later = 0;
+	const { stdout } = await runVideoTool("ffprobe", [...videoInput, "-select_streams", String(meta.streamIndex),
+		"-read_intervals", `${ffmpegTime(start + meta.origin)}%${ffmpegTime(start + meta.origin + 1e6)}`, "-show_entries", "packet=pts", "-of", "csv=p=0", "-i", path], signal,
+		{ maxBuffer: 16 * 1024 * 1024, enough: chunk => (later += parse(chunk).filter(pts => pts >= first).length) >= 64 });
+	const earlier = parse(stdout.toString()).filter(pts => pts >= zero && pts < first);
 	return earlier.length ? seconds(earlier.reduce((a,b) => Math.max(a,b))) : undefined;
 }
 
