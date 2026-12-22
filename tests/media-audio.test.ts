@@ -168,3 +168,20 @@ test("absence is distinct from invalid requests, decoder failures and aborts", a
   await assert.rejects(pending, { name: "AbortError" });
   await assert.rejects(decodeAudio(clip, controller.signal), { name: "AbortError" });
 });
+
+test("Ogg Vorbis block switches at sharp sounds don't cut the audio or invent gaps", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "video-vorbis-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const clicks = join(dir, "clicks.ogg");
+  execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*600*t)*exp(-40*mod(t,0.5))':d=20:s=44100", "-c:a", "libvorbis", clicks]);
+  const { spans, ogg } = await decodeAudio({ path: clicks, stream: 0, offset: 0, seconds: 20 });
+  assert.deepEqual(spans, [[0, 20]]);
+  const pcm = (args: string[], input?: Buffer) => {
+    const bytes = execFileSync("ffmpeg", ["-v", "error", ...args, "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"], { input });
+    return new Int16Array(bytes.buffer, bytes.byteOffset, bytes.length >> 1);
+  };
+  const got = pcm(["-i", "pipe:0"], Buffer.from(ogg, "base64")), want = pcm(["-i", clicks, "-af", "asetpts=N/SR/TB"]);
+  let worst = 0;
+  for (let i = 0; i < 16000 * 19; i++) worst = Math.max(worst, Math.abs(got[i] - want[i]));
+  assert.ok(worst < 300, `largest sample difference ${worst}`);
+});

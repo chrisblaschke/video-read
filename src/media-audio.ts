@@ -61,7 +61,7 @@ export async function compressAudio(audio: { ogg: string; duration: number }, kb
 // Measure decoded frames *before* resampling: filter delay would otherwise move
 // samples across holes. Convert both endpoints to output sample indices;
 // accumulating rounded frame lengths would drift on e.g. 44.1 kHz sources.
-function coverage(stats: string): Span[] {
+function coverage(stats: string, jitter: number): Span[] {
 	const runs: Span[] = [];
 	for (const [, pts, count, hz] of stats.matchAll(/^src (-?\d+) (\d+) 1\/(\d+)$/gm)) {
 		const start = Math.round(Number(pts) * rate / Number(hz));
@@ -74,7 +74,20 @@ function coverage(stats: string): Span[] {
 	return runs;
 }
 
-export async function decodeAudio({ path, stream, offset, seconds }: Clip, signal?: AbortSignal):
+// Ogg Vorbis times slip by one block where block sizes change, usually at a sharp sound,
+// and then slip straight back. Taken literally that cuts the sound and inserts silence.
+function slips(stats: string) {
+	let end: number | undefined, gap = 0;
+	for (const [, pts, count] of stats.matchAll(/^src (-?\d+) (\d+) /gm)) {
+		const step = end === undefined ? 0 : Number(pts) - end;
+		if (gap > 0 && step === -gap) return true;
+		gap = step;
+		end = Number(pts) + Number(count);
+	}
+	return false;
+}
+
+export async function decodeAudio({ path, stream, offset, seconds }: Clip, signal?: AbortSignal, tolerance = jitter):
 	Promise<{ ogg: string; delay: number; duration: number; spans: Span[] }> {
 	signal?.throwIfAborted();
 	if (!Number.isInteger(stream) || stream < 0 || stream > 0x7fffffff) throw new VideoError("Invalid audio stream index");
@@ -86,7 +99,7 @@ export async function decodeAudio({ path, stream, offset, seconds }: Clip, signa
 	// A one-millisecond clip is shorter than the default 32-tap resampler.
 	const taps = Math.min(32, samples - 2);
 	const filter = `[0:a:${stream}]atrim=start=0:end=${samples / rate},asplit[clock][raw];` +
-		`[raw]aresample=${rate}:filter_size=${taps}:async=1:min_comp=${jitter}:min_hard_comp=${jitter},` +
+		`[raw]aresample=${rate}:filter_size=${taps}:async=1:min_comp=${tolerance}:min_hard_comp=${tolerance},` +
 		`atrim=end_pts=${samples},asetpts=PTS-STARTPTS[a]`;
 	const args = ["-nostdin", "-loglevel", "error", "-protocol_whitelist", "file", "-format_whitelist", formats,
 		"-ss", ffmpegTime(offset), "-t", ffmpegTime(seconds), "-i", path, "-filter_complex", filter,
@@ -106,7 +119,8 @@ export async function decodeAudio({ path, stream, offset, seconds }: Clip, signa
 			reject(new VideoError(`Cannot decode audio stream ${stream} (${err.code ?? err.signal ?? "unknown"})`));
 		});
 	});
-	const runs = coverage(stats);
+	if (tolerance === jitter && slips(stats)) return decodeAudio({ path, stream, offset, seconds }, signal, 0.025);
+	const runs = coverage(stats, tolerance);
 	// With no frames FFmpeg writes only stream headers, without an EOS page.
 	const count = runs.length ? finalGranule(data) : 0; // FLAC granules count decoded samples.
 	if (!count) throw new NoAudioError(`No audio in this window on stream ${stream}`);
