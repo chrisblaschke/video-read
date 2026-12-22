@@ -49,3 +49,38 @@ Every system gets the same file, question and instructions, 600 seconds and 40 t
 | `gemini` | Gemini 4 Neon at high effort, watching through the Antigravity CLI's own file reader, which plays video with sound at up to 24 fps |
 
 The extra arms need settings, listed where they are used in [`run.py`](run.py).
+
+The versions were claude-video `03ceb42` and claude-real-video `531ec42`. claude-video's own Linux setup failed on mismatched torch packages, so we installed the matching torchvision by hand.
+
+## Results, 21 December 2026
+
+One trial per clip and system. `report` prints your own runs beside these, which are in [`baseline.jsonl`](baseline.jsonl).
+
+| System | Correct | Median time | Tool calls | Cost per question* |
+|---|---|---|---|---|
+| `shell` | 36/36 | 30 s | 7.8 | $0.18 |
+| `claude-video` | 36/36 | 49 s | 8.1 | $0.16 |
+| `video_read@db47bdc` | 33/36 | 20 s | 4.5 | $0.09 |
+| `crv` | 31/36 | 51 s | 13.3 | $0.11 |
+| `uniform` | 26/36 | 28 s | 0 | $0.67 |
+| `gemini` | 26/36 | 60 s | 9.2 | not reported |
+
+\* At API list prices. The runs used a subscription.
+
+**Where others beat `video_read@db47bdc`**
+
+- `color_hlg`: it shows HLG frames without converting them, so the model picked the washed-out colour, twice in two trials. `shell` and `claude-video` got it right by reading raw pixels and converting them by hand.
+- `box_ts`, `box_gif`: it refuses both formats. Plain FFmpeg reads them.
+- `flash_toast`, `flash_beacon`: it got both right, but took 98 s and 127 s against 30 s and 27 s for `shell`. Nothing in the tool points at a brief silent change in the picture, so the model searches by trial and error. `shell` compares frames in a few lines of Python. claude-real-video's list of changed frames held the toast on the first call.
+- `count_jacks`, `order_kitchen`: also correct, but two to three times as slow as `shell`.
+
+**Where it leads.** It has the lowest cost and time, at about half of `shell`'s calls and cost. It measured all three sound offsets exactly in 3 calls, where `crv` got one, and `uniform` and `gemini` none.
+
+**Read the losses with care**
+
+- Gemini's reader sends nothing for files over about 20 MB and doesn't say so. Three of its misses are such files. With those clips shrunk to 10 MB it got two of them. Another two misses are formats its reader can't play.
+- Five misses hit the 40-call limit. With 150 calls allowed, `crv` got both of its two (`flash_beacon`, `sync_early`) and `gemini` still missed its three (`sync_*`). `crv` also missed `sync_track`, which it had got before, so its sync answers are partly luck.
+- The set separates tools less than we hoped. Astra with only a shell gets everything, and 21 of 36 clips were right for all six systems. Use it to catch broken formats, wrong timing and slow searches, not to rank good tools by a point or two.
+- One trial each can't show a small difference. 33 against 36 has a sign test p of 0.25.
+- The clips are drawn, not filmed. Real footage has noise, camera motion and clutter that these lack.
+- We wrote both the tool and the questions. Other systems' setups were checked on a separate practice clip, but their authors might do better.

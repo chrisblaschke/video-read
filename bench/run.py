@@ -19,7 +19,7 @@ from grade import grade
 
 MODEL, EFFORT = "gpt-6.3-astra", "high"
 PRICE = dict(input=8, cacheRead=.4, cacheWrite=8, output=40)  # dollars per million tokens, the API list price
-SECONDS, CALLS = 600, 40  # the same limits for every system
+SECONDS, CALLS = 600, int(os.environ.get("BENCH_CALLS", 40))  # the same limits for every system
 ENV = os.environ
 HOMEDIR = Path.home()
 WHISPER = dict(python=ENV.get("BENCH_WHISPER_PYTHON") or ENV.get("VIDEO_READ_FASTER_WHISPER_PYTHON"),
@@ -190,8 +190,20 @@ def trial(arm, case, n, media, out):
 
 
 def report(cases, out, arms):
-    arms = [a for a in arms or sorted(p.name for p in out.iterdir()) if any((out / a).glob("*.json"))]
-    data = {a: {c["id"]: [json.loads(p.read_text()) for p in sorted((out / a).glob(f"{c['id']}.*.json"))] for c in cases} for a in arms}
+    """The first arm is compared with each of the others. baseline.jsonl fills in arms that were not run here."""
+    data = {}
+    for r in [json.loads(p.read_text()) for p in sorted(out.glob("*/*.json"))]:
+        data.setdefault(r["arm"], []).append(r)
+    old = {}
+    for line in (HERE / "baseline.jsonl").read_text().splitlines():
+        r = json.loads(line)
+        old.setdefault(r["arm"], []).append(r)
+    data = old | data
+    arms = arms or sorted(data, key=lambda a: (not a.startswith("video_read"), a))
+    if missing := [a for a in arms if a not in data]:
+        sys.exit(f"No results for {', '.join(missing)}")
+    data = {a: {c["id"]: [r for r in data[a] if r["id"] == c["id"]] for c in cases} for a in arms}
+    arms = [a for a in arms if any(data[a].values())]
     score = lambda a, i: statistics.mean(r["ok"] for r in data[a][i]) if data[a][i] else None
     print("| System | Correct | Median time | Tool calls | API-equivalent cost |\n|---|---|---|---|---|")
     for a in arms:
@@ -199,13 +211,13 @@ def report(cases, out, arms):
         cost = [r["cost"] for r in rows if r["cost"] is not None]
         print(f"| {a} | {sum(r['ok'] for r in rows)}/{len(rows)} | {statistics.median(r['seconds'] for r in rows):.0f} s | "
             f"{statistics.mean(r['calls'] for r in rows):.1f} | {f'${statistics.mean(cost):.2f}' if cost else 'n/a'} |")
-    print("\n| Clip | " + " | ".join(arms) + " |\n|---" * 1 + "|---" * len(arms) + "|")
+    print("\n| Clip | " + " | ".join(arms) + " |\n|---" + "|---" * len(arms) + "|")
     for c in cases:
         cells = [f"{sum(r['ok'] for r in data[a][c['id']])}/{len(data[a][c['id']])}" for a in arms]
         print(f"| {c['id']} | " + " | ".join({"1/1": "yes", "0/1": "no", "0/0": "-"}.get(x, x) for x in cells) + " |")
     print()
-    for a in arms:
-        for b in arms[arms.index(a) + 1:]:
+    for a in arms[:1]:
+        for b in arms[1:]:
             both = [i for i in data[a] if score(a, i) is not None and score(b, i) is not None]
             up, down = [i for i in both if score(a, i) > score(b, i)], [i for i in both if score(a, i) < score(b, i)]
             k = len(up) + len(down)

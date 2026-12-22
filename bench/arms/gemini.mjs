@@ -52,6 +52,7 @@ try {
 		for (const [k, v] of Object.entries(done.usage ?? {})) usage[k] = (usage[k] ?? 0) + v;
 		next = denied && !answer && "Only read_file is allowed here. Continue with it, then answer the question."; // agy ends the turn when a tool is denied
 	}
+	if (/^\s*⚠.*\(code \d+\)/.test(answer)) throw new Error(answer.trim()); // agy reports a failed request as the answer
 	print({ answer, usage });
 } catch (e) {
 	print({ error: String(e.message ?? e) });
