@@ -800,7 +800,7 @@ function textHits(cards: Card[], query: string, limit: number) {
 }
 
 // Line backends read one base64 JPEG and print one JSON array of strings per line.
-interface Ocr { backend: string; version: unknown; bin: string; args: string[]; shards: number; lines: boolean; warm?: boolean; env?: NodeJS.ProcessEnv }
+interface Ocr { backend: string; version: unknown; bin: string; args: string[]; shards: number; lines: boolean; warm?: boolean; startMs?: number; env?: NodeJS.ProcessEnv }
 async function recognize({ bin, args, shards, lines, warm: prime, env }: Ocr, frames: { jpeg: string }[], signal?: AbortSignal) {
 	if (!frames.length) return [];
 	const dir = lines ? undefined : mkdtempSync(join(directory(), "ocr-"));
@@ -855,7 +855,7 @@ async function ocrBackends(signal?: AbortSignal) {
 	}
 	const out: Ocr[] = [], bin = executable("tesseract"), pin = process.env.VIDEO_READ_OCR_PYTHON;
 	const python = process.platform === "linux" || pin ? pythons("rapidocr", pin).find(path => pin || path !== executable("python3")) : undefined;
-	if (python) out.push({ backend: "rapidocr", version: rapidHash, bin: python, args: ["-I", "-c", rapidSource], shards: 3, lines: true,
+	if (python) out.push({ backend: "rapidocr", version: rapidHash, bin: python, args: ["-I", "-c", rapidSource], shards: 3, lines: true, startMs: 2000,
 		// Weights ship in the wheel. Never let a missing file become a download.
 		env: { ...pythonEnv(python), HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9" } });
 	if (bin) out.push({ backend: "tesseract", version: [statSync(bin).mtimeMs, process.env.VIDEO_READ_TESSERACT_LANG],
@@ -865,8 +865,10 @@ async function ocrBackends(signal?: AbortSignal) {
 
 // On a miss, spend a bounded time looking at more of the video. Keyframes cost
 // about 1 ms each to decode, against tens of ms to seek anywhere else.
-const deepFrames = 384, deepSeeks = 96, deepMs = 12_000;
-async function deepen(ocr: Ocr, opts: Search & { meta: VideoMeta; end: number }, cards: Card[], frameMs: number, deadline: number) {
+const ocrMs = new Map<string, number>(); // Measured cost per frame, by index.
+const deepFrames = 384, deepSeeks = 96, deepMs = 8000;
+async function deepen(ocr: Ocr, opts: Search & { meta: VideoMeta; end: number }, cards: Card[], frameMs: number) {
+	const deadline = performance.now() + deepMs - (ocr.startMs ?? 0);
 	const { signal, start = 0, end, meta } = opts, file = resolve(opts.file);
 	const { keys } = await packetScan(file, meta, { start, end }, signal);
 	const count = Math.min(deepFrames, Math.floor(end - start), Math.floor((deadline - performance.now()) / frameMs));
@@ -911,8 +913,7 @@ export async function searchVideoText(opts: Search & { maxCandidates?: number; m
 	let failure: unknown;
 	const warm = indexes.find(({ path }) => existsSync(path));
 	for (const { ocr, path, deep } of warm ? [warm, ...indexes.filter(i => i !== warm)] : indexes) {
-		const began = performance.now();
-		let cards = cached(path, valid), frameMs = 100;
+		let cards = cached(path, valid);
 		const existing = !!cards;
 		try {
 			if (!cards) {
@@ -921,14 +922,14 @@ export async function searchVideoText(opts: Search & { maxCandidates?: number; m
 				frames ??= await extract(opts, maxCandidates);
 				const start = performance.now();
 				cards = await index(ocr, frames, signal);
-				frameMs = (performance.now() - start) / Math.max(1, frames.length);
+				ocrMs.set(path, Math.max(10, (performance.now() - start - (ocr.startMs ?? 0)) / Math.max(1, frames.length)));
 				signal?.throwIfAborted();
 				save(path, cards);
 			}
 		} catch (err) { signal?.throwIfAborted(); failure = err; continue; }
 		if (opts.maxCandidates !== undefined || found(cards)) return show(ocr.backend, cards, existing);
 		const meta = opts.meta ?? await probeVideo(resolve(opts.file), signal);
-		const more = await deepen(ocr, { ...opts, meta, end: Math.min(opts.end ?? Infinity, meta.duration ?? Infinity) }, cards, frameMs, began + deepMs)
+		const more = await deepen(ocr, { ...opts, meta, end: Math.min(opts.end ?? Infinity, meta.duration ?? Infinity) }, cards, ocrMs.get(path) ?? 60)
 			.catch((): Card[] => { signal?.throwIfAborted(); return []; }); // Keep the first index, and don't stall again.
 		if (more) {
 			cards = cards.concat(more).sort((a, b) => a.pts - b.pts);
