@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { audioText } from "./audio-text.ts";
 import { VideoError } from "./errors.ts";
+import { printTime } from "./video-frames.ts";
 import { videoReader, videoSpec, type VideoArgs, type VideoBlock } from "./video-read.ts";
 
 export * from "./video-read.ts";
@@ -79,7 +80,7 @@ function* mediaParts({ blocks, stream }: Media, audio: boolean): Generator<{ tex
 		if (block.label) yield { text: block.label };
 		if (block.sheet) yield { jpeg: block.sheet };
 		for (const { timestamp, jpeg } of block.frames) {
-			yield { text: `Frame at ${Number(timestamp.toFixed(3))} s` };
+			yield { text: `Frame at ${printTime(timestamp)} s` };
 			yield { jpeg };
 		}
 		if (audio && block.audio) {

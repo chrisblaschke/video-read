@@ -533,33 +533,33 @@ test("long intervals default to packet analysis and share a single frame allowan
   assert.equal(labels[18].text, "Frame at 580 s");
 });
 
-test("receipts and provider labels show fractional B-frame PTS to milliseconds", async t => {
+test("receipts and provider labels show fractional B-frame PTS rounded down to milliseconds", async t => {
   const { ctx, run, media } = fixture(t);
   const file = join(ctx.cwd, "fractional.mp4");
   execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x32:r=30000/1001:d=1",
     "-c:v", "mpeg4", "-bf", "2", file]);
   const result = await run({ file, mode: "frames", start: 0, end: 0.13, fps: 30000 / 1001 });
-  const times = [0, 0.033, 0.067, 0.1];
+  const times = [0, 0.033, 0.066, 0.1];
   assert.deepEqual(JSON.parse(result.content[0].text.split("\n")[1]).framePTS, times);
   assert.deepEqual(media().map((p: any) => p.text).filter((s?: string) => s?.startsWith("Frame at")),
     times.map(t => `Frame at ${t} s`));
 });
 
-test("storyboards round tile PTS to tenths, retain sheets and leave the raw frame allowance intact", async t => {
+test("storyboards round tile PTS down to tenths, retain sheets and leave the raw frame allowance intact", async t => {
   const { ctx, run, media, done } = fixture(t);
   const file = join(ctx.cwd, "cards.mkv");
   execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=blue:s=80x48:r=8:d=16", "-c:v", "ffv1", file]);
   for (const samples of [3,129]) await assert.rejects(run({ file, mode: "storyboard", samples }), /4–128/);
   const first = await run({ file, mode: "storyboard", samples: 64 });
   assert.match(first.content[0].text, /"duration":16/);
-  assert.match(first.content[0].text, /balanced, 64\/64 moments: #01=0s #02=0\.3s .*#64=15\.8s/);
+  assert.match(first.content[0].text, /balanced, 64\/64 moments: #01=0s #02=0\.2s .*#64=15\.7s/);
   assert.match(first.content[0].text, /budget left: 192 frames, 20 sheets/);
   assert.deepEqual(first.details.astraMedia, { frames: 4, audio: 0 });
   assert.equal(decodeWidth(media()), 1024);
   done();
   assert.equal(media().filter((p: any) => p.type === "input_image").length, 4);
   const full = await run({ file, mode: "storyboard", samples: 128 });
-  assert.match(full.content[0].text, /uniform balanced, 128\/128 moments: .*#128=15\.9s/);
+  assert.match(full.content[0].text, /uniform balanced, 128\/128 moments: .*#128=15\.8s/);
   assert.doesNotMatch(full.content[0].text, /audioStreams/);
   assert.equal(decodeWidth(media()), 1024);
   done();

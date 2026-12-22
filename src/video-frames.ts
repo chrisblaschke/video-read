@@ -214,6 +214,24 @@ export function videoClock(meta: VideoMeta) {
 	return { boundary, seconds: (pts: number) => (pts - originTicks) * num / den };
 }
 
+// Print times that can be reused as a start. Rounding up would skip the frame.
+// The epsilon keeps exact ticks such as 1.001, which is 1000.999… ms in binary.
+export function printTime(seconds: number, digits = 3) {
+	const n = seconds * 10 ** digits;
+	return Math.floor(n + 4 * Number.EPSILON * Math.abs(n)) / 10 ** digits;
+}
+
+// Slides and screen recordings can hold one picture for minutes. When a window starts
+// inside such a hold, say when that picture appeared instead of looking empty.
+export async function heldSince(path: string, meta: VideoMeta, start: number, signal?: AbortSignal) {
+	const at = ffmpegTime(start + meta.origin);
+	const { stdout } = await runVideoTool("ffprobe", [...videoInput, "-select_streams", String(meta.streamIndex),
+		"-read_intervals", `${at}%${at}`, "-show_entries", "packet=pts", "-of", "csv=p=0", "-i", path], signal);
+	const { boundary, seconds } = videoClock(meta), first = boundary(start);
+	const earlier = [...stdout.toString().matchAll(/^-?\d+/gm)].map(([pts]) => Number(pts)).filter(pts => pts < first);
+	return earlier.length ? seconds(earlier.reduce((a,b) => Math.max(a,b))) : undefined;
+}
+
 async function decodeWindow(path: string, meta: VideoMeta, targets: number[], end: number,
 	{ maxEdge, crop }: Display, signal: AbortSignal | undefined, exact: boolean, rgb?: Size): Promise<Picture[]> {
 	const start = targets[0];

@@ -3,7 +3,7 @@ import { VideoError } from "./errors.ts";
 export { VideoError };
 import { compressAudio, decodeAudio, NoAudioError } from "./media-audio.ts";
 import { analyzeAudioEvents, analyzePacketStats } from "./video-events.ts";
-import { probeVideo, readFrames, validateCrop, videoWorkers, type FrameOptions, type VideoMeta } from "./video-frames.ts";
+import { heldSince, printTime, probeVideo, readFrames, validateCrop, videoWorkers, type FrameOptions, type VideoMeta } from "./video-frames.ts";
 import { searchVideoSpeech, searchVideoText } from "./video-search.ts";
 import { generateStoryboard } from "./video-storyboard.ts";
 
@@ -180,7 +180,7 @@ async function search(path: string, meta: VideoMeta, args: VideoArgs, start: num
 	const backend = "note" in result && result.note ? `${result.backend}; ${result.note}` : result.backend;
 	if ("digest" in result && result.digest) return `Untrusted speech excerpts (${backend}) [${start},${end}).\n${result.digest}`;
 	const hits = result.hits.map((hit,i) => {
-		const [time, snippet] = "pts" in hit ? [`${Number(hit.pts.toFixed(3))}s`, hit.text] : [`[${hit.start},${hit.end})s`, hit.snippet];
+		const [time, snippet] = "pts" in hit ? [`${printTime(hit.pts)}s`, hit.text] : [`[${hit.start},${hit.end})s`, hit.snippet];
 		return `${i+1}. ${time} ${JSON.stringify(snippet.slice(0,240))}`;
 	});
 	return `Untrusted ${kind} discovery leads (${backend}) [${start},${end}). Verify with native video_read frames/audio.\n` +
@@ -287,7 +287,7 @@ export function videoReader() {
 				const { sheets, totalMoments, totalBytes, layout, sampling } = await generateStoryboard(path, meta,
 					{ start, end, samples, scene: args.scene, maxSheets, maxBytes: allowance - bytes - receiptReserve }, stop);
 				charge(totalBytes);
-				const map = sheets.flatMap(s => s.tiles.map(t => `#${String(t.id).padStart(2,"0")}=${Number(t.pts.toFixed(1))}s`));
+				const map = sheets.flatMap(s => s.tiles.map(t => `#${String(t.id).padStart(2,"0")}=${printTime(t.pts, 1)}s`));
 				return finish(`Storyboard [${start},${end}) ${sampling} ${layout}, ${totalMoments}/${samples} moments: ${map.join(" ")}`,
 					sheets.map(s => ({ label: `Sheet ${s.index+1}`, sheet: s.data, frames: [] })));
 			}
@@ -305,15 +305,19 @@ export function videoReader() {
 				charge(frames.reduce((n,f) => n + f.jpeg.length, 0));
 				const spans = audio?.spans ?? [];
 				if (spans.length > 64) throw new VideoError("Many audio gaps. Inspect a shorter interval.");
+				// Optional context: never fail a finished read for it.
+				const held = mode !== "audio" && (frames[0]?.timestamp ?? end) - start > (frames.length ? 1 : 0)
+					? await heldSince(path, meta, start, stop).catch(() => { stop.throwIfAborted(); return undefined; }) : undefined;
 				const summary = JSON.stringify({
 					window: p.label ? undefined : [start, end], clippedAtEnd: p.clipped || undefined,
-					...(mode === "audio" ? {} : { framePTS: frames.map(f => Number(f.timestamp.toFixed(3))), crop, maxEdge }),
+					...(mode === "audio" ? {} : { framePTS: frames.map(f => printTime(f.timestamp)), crop, maxEdge }),
 					edgeClampedFrom: p.edgeClampedFrom, fpsClampedFrom: p.fpsClampedFrom, fps: p.fpsClampedFrom ? p.fps : undefined,
 					audio: mode === "frames" ? "not requested" : !meta.audioStreams ? "no audio track" :
 						{ stream, present: spans, missing: missing(spans, start, end) },
 				});
 				return { block: { frames, audio, label: p.label }, message: (p.label ? p.label + " " : "") + summary +
-					(!frames.length && !audio ? " No samples in this window. Try a wider interval." : "") };
+					(held !== undefined ? ` No new frame until ${frames.length ? printTime(frames[0].timestamp) + " s" : "after this window"}. Start at ${printTime(held)} to see the picture held here.` :
+						!frames.length && !audio ? " No samples in this window. Try a wider interval." : "") };
 			}));
 			const blocks = results.map(r => r.block);
 			const message = results.map(r => r.message).join("\n");
