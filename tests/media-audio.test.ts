@@ -184,4 +184,6 @@ test("Ogg Vorbis block switches at sharp sounds don't cut the audio or invent ga
   let worst = 0;
   for (let i = 0; i < 16000 * 19; i++) worst = Math.max(worst, Math.abs(got[i] - want[i]));
   assert.ok(worst < 300, `largest sample difference ${worst}`);
+  // This window ends just after a slip, before its time comes back.
+  await decodeAudio({ path: clicks, stream: 0, offset: 8.1945, seconds: 1.3 });
 });

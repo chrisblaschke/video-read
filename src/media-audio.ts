@@ -11,7 +11,7 @@ export function ffmpegTime(seconds: number) {
 const rate = 16000;
 // Matroska/WebM clocks can round frames to whole milliseconds. Use the same
 // tolerance for coverage and FFmpeg so that rounding doesn't insert holes.
-const jitter = 0.001;
+const jitter = 0.001, slip = 0.025;
 const formats = "wav,mp3,mov,matroska,webm,ogg,flac,aac,aiff,caf,asf,avi,mpeg,mpegts,flv,amr,ac3";
 type Clip = { path: string; stream: number; offset: number; seconds: number };
 type Span = [number, number];
@@ -78,9 +78,9 @@ function coverage(stats: string, jitter: number): Span[] {
 // and then slip straight back. Taken literally that cuts the sound and inserts silence.
 function slips(stats: string) {
 	let end: number | undefined, gap = 0;
-	for (const [, pts, count] of stats.matchAll(/^src (-?\d+) (\d+) /gm)) {
+	for (const [, pts, count, hz] of stats.matchAll(/^src (-?\d+) (\d+) 1\/(\d+)$/gm)) {
 		const step = end === undefined ? 0 : Number(pts) - end;
-		if (gap > 0 && step === -gap) return true;
+		if (gap > jitter * Number(hz) && gap <= slip * Number(hz) && step === -gap) return true;
 		gap = step;
 		end = Number(pts) + Number(count);
 	}
@@ -119,7 +119,7 @@ export async function decodeAudio({ path, stream, offset, seconds }: Clip, signa
 			reject(new VideoError(`Cannot decode audio stream ${stream} (${err.code ?? err.signal ?? "unknown"})`));
 		});
 	});
-	if (tolerance === jitter && slips(stats)) return decodeAudio({ path, stream, offset, seconds }, signal, 0.025);
+	if (tolerance === jitter && slips(stats)) return decodeAudio({ path, stream, offset, seconds }, signal, slip);
 	const runs = coverage(stats, tolerance);
 	// With no frames FFmpeg writes only stream headers, without an EOS page.
 	const count = runs.length ? finalGranule(data) : 0; // FLAC granules count decoded samples.
@@ -127,7 +127,7 @@ export async function decodeAudio({ path, stream, offset, seconds }: Clip, signa
 	const first = runs[0][0];
 	const last = first + count;
 	// Allow the same timestamp jitter plus one partial sample at the end.
-	if (first < 0 || last > samples || Math.abs(last - runs.at(-1)![1]) > jitter * rate + 1) {
+	if (first < 0 || last > samples || Math.abs(last - runs.at(-1)![1]) > tolerance * rate + 1) {
 		throw new VideoError("Cannot align decoded audio with the requested window");
 	}
 	runs.at(-1)![1] = last;
