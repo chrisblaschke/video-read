@@ -276,12 +276,12 @@ test("steering keeps the images it interrupts and renews the budget; the oldest 
 	recording(16);
 	ctx.model = { ...claude, contextWindow: 200_000 };
 	const many = { mode: "frames" as const, start: 0, end: 2, fps: 16 };
-	const ids = ["a", "b", "c", "d", "e", "f", "g"]; // 224 images, over one budget of 192.
+	const ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]; // 320 images, over one budget of 288.
 	for (const id of ids) {
 		await read(id, many);
 		hooks.message_start({ message: { role: "user" } });
 		assert.equal(images(contextOf(hooks, ctx, id)![1]), 32);
 		assistant("toolUse");
 	}
-	assert.deepEqual(contextOf(hooks, ctx, ...ids)!.slice(1).map(images), [0, 0, 0, 0, 32, 32, 32]);
+	assert.deepEqual(contextOf(hooks, ctx, ...ids)!.slice(1).map(images), [0, 0, 0, 0, 0, 0, 0, 32, 32, 32]);
 });

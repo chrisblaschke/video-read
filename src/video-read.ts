@@ -220,18 +220,17 @@ async function events(path: string, meta: VideoMeta, args: VideoArgs, start: num
 // One reader per user request. Only successful reads consume budgets or hide metadata on the next call.
 export function videoReader() {
 	const sources = new Map<string, { identity: string; meta: VideoMeta; shown: boolean }>();
-	let framesLeft = 192, sheetsLeft = 24, bytesLeft = requestBytes;
+	let framesLeft = 288, sheetsLeft = 24, bytesLeft = requestBytes;
 	// rawAudio: false drops the encoded sound but keeps its spans, for callers that send a transcript instead.
 	return async (path: string, identity: string, args: VideoArgs, signal?: AbortSignal, { rawAudio = true } = {}): Promise<Result> => {
 		const { stream = 0 } = args;
 		const searchOpts = args.kind !== undefined || args.query !== undefined;
 		const mode = args.mode ?? (searchOpts ? "search" : args.samples !== undefined ? "storyboard" : args.eventKind !== undefined ? "events" : "both");
 		const discovery = mode === "storyboard" || mode === "search" || mode === "events";
-		if ((discovery && [args.windows, args.fps, args.crop, args.maxEdge].some(x => x !== undefined)) ||
-			(mode !== "storyboard" && (args.samples !== undefined || args.scene !== undefined)) ||
-			(mode !== "events" && (args.eventKind !== undefined || args.dense !== undefined)) ||
-			(mode !== "search" && (searchOpts || args.limit !== undefined)))
-			throw new VideoError("Use only options for the selected mode. Discovery modes cannot take windows or frame options.");
+		const wrong = ([...(discovery ? ["windows", "fps", "crop", "maxEdge"] : []), ...(mode !== "storyboard" ? ["samples", "scene"] : []),
+			...(mode !== "events" ? ["eventKind", "dense"] : []), ...(mode !== "search" ? ["kind", "query", "limit"] : [])] as (keyof VideoArgs)[])
+			.filter(name => args[name] !== undefined);
+		if (wrong.length) throw new VideoError(`Mode ${mode} doesn't take ${wrong.join(", ")}.`);
 		if ((args.dense !== undefined && typeof args.dense !== "boolean") || (args.scene !== undefined && typeof args.scene !== "boolean"))
 			throw new VideoError("dense and scene must be booleans.");
 		const cached = sources.get(path);
