@@ -8,8 +8,8 @@ const run = promisify(execFile);
 const big = { maxBuffer: 1 << 28 };
 
 async function media(file: string) {
-	const probe = JSON.parse((await run("ffprobe", ["-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json", file])).stdout);
-	const seconds = Number(probe.format.duration), out: object[] = [];
+	const probe = JSON.parse((await run("ffprobe", ["-v", "error", "-show_entries", "format=duration:stream=codec_type,duration", "-of", "json", file])).stdout);
+	const seconds = Number(probe.format.duration ?? probe.streams[0].duration), out: object[] = [];
 	const text = (s: string) => out.push({ type: "input_text", text: s });
 	const count = Number(process.env.BENCH_FRAMES ?? 192), tmp = process.env.TMPDIR!;
 	const { stderr } = await run("ffmpeg", ["-v", "info", "-i", file, "-an", "-vf",
@@ -36,7 +36,14 @@ async function media(file: string) {
 
 export default function (pi: any) {
 	let parts: object[] = [];
-	pi.on("before_agent_start", async (_event: unknown, ctx: { cwd: string }) => { parts = await media(`${ctx.cwd}/${process.env.BENCH_CLIP}`); });
+	pi.on("before_agent_start", async (_event: unknown, ctx: { cwd: string }) => {
+		try {
+			parts = await media(`${ctx.cwd}/${process.env.BENCH_CLIP}`);
+		} catch (e) { // without this Pi would carry on and ask about a clip nobody attached
+			console.error(e);
+			process.exit(3);
+		}
+	});
 	pi.on("before_provider_request", ({ payload }: any) => {
 		const input = [...payload.input], at = input.findLastIndex((i: any) => i.role === "user");
 		input[at] = { ...input[at], content: [...parts, ...[input[at].content].flat()] };

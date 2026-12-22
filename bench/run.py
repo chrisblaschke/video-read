@@ -9,7 +9,7 @@ uv run bench/run.py report [ARM ...]                    print the tables
 
 Finished trials are skipped, so rerun the same command after an interruption.
 """
-import argparse, glob, json, math, os, re, shutil, signal, statistics, subprocess, sys, tempfile, threading, time
+import argparse, glob, hashlib, json, math, os, re, shutil, signal, statistics, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -32,7 +32,7 @@ HINTS = {
     "shell": "Inspect it with shell and view_image. The shell has ffmpeg, ffprobe, tesseract (English), python3 with numpy and Pillow, and whisper (timed transcripts, see whisper --help).",
     "claude-video": "Inspect it with the /watch skill: read {skill}/SKILL.md with shell first. SKILL_DIR is {skill}. Setup is done, with the local engine and WhisperX. View frames with view_image.",
     "crv": "Inspect it with the claude-real-video tools.",
-    "gemini": "Watch it with read_file, as often as you need: set VideoOptions to choose the time range, FPS, resolution, sound and transcript.",
+    "gemini": "Watch it with read_file, as often as you need: set VideoOptions to choose the time range, FPS, resolution, sound and transcript. No other tool works here. The video is {seconds} s long.",
 }
 
 
@@ -45,33 +45,46 @@ def whisper_env():
         "VIDEO_READ_FASTER_WHISPER_MODEL": WHISPER["model"] or "", **({"LD_LIBRARY_PATH": libs} if libs else {})}
 
 
-def checkout(ref, out):
-    """A path is used as it is. A git ref is exported, so uncommitted edits cannot leak in."""
-    if Path(ref).is_dir():
-        return Path(ref).resolve()
-    sha = subprocess.check_output(["git", "-C", HERE, "rev-parse", "--short", f"{ref}^{{commit}}"], text=True).strip()
-    path = out / "src" / sha
+def resolve(arm, out):
+    """video_read@REF becomes video_read@COMMIT, or video_read@FOLDER-HASH for a checkout path, so changed code never reuses old results."""
+    name, _, ref = arm.partition("@")
+    if name != "video_read" or ref in {p.name for p in (out / "src").glob("*")}:
+        return arm
+    if Path(ref).is_dir() and ref:
+        root = Path(ref).resolve()
+        tar = subprocess.check_output(["tar", "c", "--sort=name", "--mtime=@0", "--owner=0", "--group=0", "-C", root, "src", "package.json"])
+        key = f"{root.name}-{hashlib.sha256(tar).hexdigest()[:8]}"
+    else:
+        key = subprocess.check_output(["git", "-C", HERE, "rev-parse", "--short=7", f"{ref or 'HEAD'}^{{commit}}"], text=True).strip()
+        tar = subprocess.check_output(["git", "-C", HERE.parent, "archive", key, "src", "package.json"])
+    path = out / "src" / key
     if not path.exists():
-        path.mkdir(parents=True)
-        tar = subprocess.check_output(["git", "-C", HERE.parent, "archive", sha, "src", "package.json"])
-        subprocess.run(["tar", "x", "-C", path], input=tar, check=True)
-    return path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        new = Path(tempfile.mkdtemp(dir=path.parent))
+        subprocess.run(["tar", "x", "-C", new], input=tar, check=True)
+        try:
+            new.rename(path)
+        except OSError:  # another run got there first
+            shutil.rmtree(new)
+    return f"{name}@{key}"
 
 
 def sandbox(work, extra=(), env={}):
     ro = ["/usr", "/etc/alternatives", "/etc/ld.so.cache", "/etc/ssl", "/etc/fonts", str(HERE / "arms/whisper"), str(HERE / "arms/whisper.py"), *extra]
+    uv = shutil.which("uv")  # models reach for it. Offline, it just runs the system Python
+    env = {"UV_OFFLINE": "1", "UV_PYTHON": "/usr/bin/python3", "UV_NO_PROJECT": "1", "UV_CACHE_DIR": "/tmp/uv", **env}
     if WHISPER["python"]:
         ro += [str(Path(WHISPER["python"]).parent.parent), str(HOMEDIR / ".local/share/uv/python")]
         if WHISPER["model"] and Path(WHISPER["model"]).exists():
             ro.append(str(Path(WHISPER["model"]).parent.parent))  # snapshots link to blobs beside them
     gpu = [x for d in sorted(glob.glob("/dev/nvidia*")) for x in ("--dev-bind", d, d)]
-    env = {"PATH": f"{HERE}/arms:/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8", **{k: v for k, v in whisper_env().items() if not k.startswith("VIDEO")}, **env}
-    return ["--unshare-all", "--die-with-parent", "--clearenv", "--proc", "/proc", "--dev", "/dev", *gpu, "--tmpfs", "/tmp", "--symlink", "usr/bin", "/bin",
+    env = {"PATH": f"{HERE}/arms:/usr/bin:/bin:/opt", "HOME": "/tmp", "LANG": "C.UTF-8", **{k: v for k, v in whisper_env().items() if not k.startswith("VIDEO")}, **env}
+    return ["--unshare-all", "--die-with-parent", "--clearenv", "--proc", "/proc", "--dev", "/dev", *gpu, "--bind", str(work / ".tmp"), "/tmp", "--symlink", "usr/bin", "/bin",
         "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", *(x for p in ro if Path(p).exists() for x in ("--ro-bind", p, p)),
-        "--bind", str(work), str(work), "--chdir", str(work), *(x for k, v in env.items() for x in ("--setenv", k, v))]
+        "--bind", str(work), str(work), "--chdir", str(work), *(("--ro-bind", str(Path(uv).resolve()), "/opt/uv") if uv else ()), *(x for k, v in env.items() for x in ("--setenv", k, v))]
 
 
-def command(arm, work, clip, question, out):
+def command(arm, work, clip, case, out):
     name, _, ref = arm.partition("@")
     env = {k: ENV[k] for k in ("PATH", "HOME", "USER", "LANG", "SSL_CERT_FILE", "PI_CODING_AGENT_DIR") if k in ENV} | whisper_env()
     env |= {"TMPDIR": str(work / ".tmp"), "BENCH_AUDIT": str(work / ".audit"), "BENCH_CLIP": clip, "BENCH_WHISPER": str(HERE / "arms/whisper")}
@@ -80,10 +93,10 @@ def command(arm, work, clip, question, out):
         if "BENCH_GEMINI_DIR" in ENV:
             env["BENCH_GEMINI_DIR"] = ENV["BENCH_GEMINI_DIR"]
         env |= {"AGY_ACP_FORCE_FILE_STORAGE": "1", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
-        prompt = f"{SYSTEM.format(hint=hint)}\n\nVideo file: {work / clip}\n{question}"
+        prompt = f"{SYSTEM.format(hint=hint.format(seconds=case['seconds']))}\n\nVideo file: {work / clip}\n{case['question']}"
         return ["node", str(HERE / "arms/gemini.mjs"), ENV.get("BENCH_GEMINI_MODEL", "gemini-4-neon"), prompt], env
     if name == "video_read":
-        ext, tools = checkout(ref or "HEAD", out) / "src/index.ts", "video_read"
+        ext, tools = out / "src" / ref / "src/index.ts", "video_read"
     elif name == "shell":
         env["BENCH_SANDBOX"], tools = json.dumps(sandbox(work)), "shell,view_image"
     elif name == "claude-video":  # BENCH_CLAUDE_VIDEO: a checkout. BENCH_CLAUDE_VIDEO_HOME: the home its setup.py wrote to
@@ -99,12 +112,12 @@ def command(arm, work, clip, question, out):
         tools, ext = "watch_video,get_frames,read_video,listen_audio,get_transcript", HERE / "arms/mcp.ts"
     args = ["pi", "-p", "--mode", "json", "--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-mcp", "--no-tools",
         *(["--tools", tools] if tools else []), "-e", str(ext), "-e", str(HERE / "arms/audit.ts"),
-        "--model", f"openai-codex/{MODEL}", "--thinking", EFFORT, "--system-prompt", SYSTEM.format(hint=hint), f"Video file: {clip}\n{question}"]
+        "--model", f"openai-codex/{MODEL}", "--thinking", EFFORT, "--system-prompt", SYSTEM.format(hint=hint), f"Video file: {clip}\n{case['question']}"]
     return args, env
 
 
 def trial(arm, case, n, media, out):
-    path = out / arm.replace("/", "_") / f"{case['id']}.{n}.json"
+    path = out / arm / f"{case['id']}.{n}.json"
     if path.exists():
         return json.loads(path.read_text())
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -114,7 +127,7 @@ def trial(arm, case, n, media, out):
         work = Path(tmp).resolve()
         (work / ".tmp").mkdir()
         shutil.copy(media / case["file"], work / clip)
-        args, env = command(arm, work, clip, case["question"], out)
+        args, env = command(arm, work, clip, case, out)
         began, log = time.time(), open(path.with_suffix(".jsonl"), "w")
         p = subprocess.Popen(args, cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, text=True, start_new_session=True)
 
@@ -140,14 +153,15 @@ def trial(arm, case, n, media, out):
                 calls.append(e.get("args"))
                 if len(calls) > CALLS:
                     stop("too many tool calls")
+                    break
             elif kind == "message_end" and m.get("role") == "assistant":
                 for k in usage:
                     usage[k] += m["usage"].get(k, 0)
                 text = "".join(c.get("text", "") for c in m["content"] if c["type"] == "text")
                 if m.get("stopReason") == "error":
                     error = "provider: " + str(m.get("errorMessage"))[:300]
-                else:
-                    error = None
+                elif error and error.startswith("provider"):
+                    error = None  # Pi retried and got through
             elif "answer" in e:
                 text, u = e["answer"], e["usage"]
                 usage = dict(input=u["inputTokens"], cacheRead=u.get("cachedReadTokens", 0), cacheWrite=0, output=u["outputTokens"])
@@ -176,7 +190,7 @@ def trial(arm, case, n, media, out):
 
 
 def report(cases, out, arms):
-    arms = arms or sorted(p.name for p in out.iterdir() if p.is_dir() and p.name != "src")
+    arms = [a for a in arms or sorted(p.name for p in out.iterdir()) if any((out / a).glob("*.json"))]
     data = {a: {c["id"]: [json.loads(p.read_text()) for p in sorted((out / a).glob(f"{c['id']}.*.json"))] for c in cases} for a in arms}
     score = lambda a, i: statistics.mean(r["ok"] for r in data[a][i]) if data[a][i] else None
     print("| System | Correct | Median time | Tool calls | API-equivalent cost |\n|---|---|---|---|---|")
@@ -213,8 +227,9 @@ def main():
     if a.only:
         cases = [c for c in cases if c["id"] in a.only.split(",")]
     if a.arms[0] == "report":
-        return report(cases, out, a.arms[1:])
+        return report(cases, out, [resolve(arm, out) for arm in a.arms[1:]])
     out.mkdir(parents=True, exist_ok=True)
+    a.arms = [resolve(arm, out) for arm in a.arms]
     jobs = [(arm, c) for k, c in enumerate(cases) for arm in a.arms[k % len(a.arms):] + a.arms[:k % len(a.arms)]]  # interleaved, so drift hits all alike
     with ThreadPoolExecutor(a.workers) as pool:
         done = list(pool.map(lambda j: trial(j[0], j[1], a.trial, a.media.resolve(), out), jobs))
