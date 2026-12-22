@@ -316,24 +316,32 @@ export function videoReader() {
 					(!frames.length && !audio ? " No samples in this window. Try a wider interval." : "") };
 			}));
 			const blocks = results.map(r => r.block);
-			let message = results.map(r => r.message).join("\n");
+			const message = results.map(r => r.message).join("\n");
 			// Decide once, in input order, after every JPEG, receipt and FLAC is sized.
-			// At 96 kb/s CBR, allow 16,000 base64 bytes/s plus Ogg pages and headers.
-			const audioBytes = () => blocks.reduce((n,b) => n + (b.audio?.ogg.length ?? 0), 0);
+			const clips = blocks.flatMap(({ audio }, i) => audio ? [{ audio, id: plans[i].id }] : []);
+			const total = clips.reduce((n,c) => n + c.audio.ogg.length, 0);
 			const available = allowance - bytes - receiptBytes(message);
-			if (audioBytes() > available && available > 0) {
-				const duration = blocks.reduce((n,b) => n + (b.audio?.duration ?? 0), 0);
-				const kbps = available >= duration * 16200 + blocks.length * 1024 ? 96 : 48;
-				const changed = await Promise.all(blocks.map(async ({ audio }, i) => {
-					if (!audio || audio.ogg.length <= audio.duration * kbps * 1000 / 6) return;
+			for (const kbps of [96, 48] as const) {
+				if (total <= available) break;
+				// Six bits per base64 character, excluding Ogg overhead. Skip impossible
+				// rates; never inflate a small FLAC (e.g. silence) or transcode Opus.
+				const minimum = (seconds: number) => seconds * kbps * 1000 / 6;
+				if (clips.reduce((n,{ audio }) => n + Math.min(audio.ogg.length, minimum(audio.duration)), 0) > available) continue;
+				const candidates = clips.filter(({ audio }) => audio.ogg.length > minimum(audio.duration));
+				const encoded = await Promise.all(candidates.map(async ({ audio, id }) => {
 					const ogg = await compressAudio(audio, kbps, stop);
-					if (!ogg || ogg.length >= audio.ogg.length) return;
-					audio.ogg = ogg;
-					return plans[i].id;
+					if (ogg && ogg.length < audio.ogg.length) return { audio, id, ogg };
 				}));
-				if (changed.some(Boolean)) message += `\nAudio compressed (lossy Opus ${kbps} kb/s)${args.windows ? ": " + changed.filter(Boolean).join(",") : ""}.`;
+				const changed = encoded.filter(c => c !== undefined);
+				if (!changed.length) continue;
+				const note = `\nAudio compressed (lossy Opus ${kbps} kb/s)${args.windows ? ": " + changed.map(c => c.id).join(",") : ""}.`;
+				const savings = changed.reduce((n,c) => n + c.audio.ogg.length - c.ogg.length, 0);
+				if (bytes + total - savings + receiptBytes(message + note) > allowance) continue;
+				for (const c of changed) c.audio.ogg = c.ogg;
+				charge(total - savings);
+				return finish(message + note, blocks);
 			}
-			charge(audioBytes());
+			charge(total);
 			return finish(message, blocks);
 		} finally {
 			fail.abort(); // Stop sibling decoders on the first failure.

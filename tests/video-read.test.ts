@@ -488,7 +488,8 @@ test("only overflow uses Opus, sized across all 240 s and 36 frames or one 300 s
   const { ctx, run, media, done } = fixture(t);
   const file = join(ctx.cwd, "mixed.mkv");
   execFileSync("ffmpeg", ["-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", "256x256", "-framerate", "1/5", "-i", "pipe:0",
-    "-f", "lavfi", "-i", "anoisesrc=r=16000:d=300:seed=17", "-vf", "loop=59:1:0", "-c:v", "ffv1", "-c:a", "pcm_s16le", file],
+    "-f", "lavfi", "-i", "anoisesrc=r=16000:d=300:seed=17", "-af", "apad=pad_dur=120", "-vf", "loop=83:1:0",
+    "-c:v", "ffv1", "-c:a", "pcm_s16le", file],
     { input: randomBytes(256 * 256 * 3) });
   const read = (end: number) => run({ file, mode: "audio", start: 0, end });
   assert.doesNotMatch((await read(120)).content[0].text, /compressed/);
@@ -507,6 +508,12 @@ test("only overflow uses Opus, sized across all 240 s and 36 frames or one 300 s
   assert.match(mixed.content[0].text, /Audio compressed .*Opus 48 kb\/s.*A,B,C,D/);
   assert.ok(audio().every((ogg: Buffer) => ogg.includes("OpusHead")));
   assert.ok(JSON.stringify(media()).length < 6 * 1024 * 1024);
+  done();
+  // Two quiet windows already fit as FLAC. Don't inflate those or drop to 48 unnecessarily.
+  windows.splice(2, 2, { start: 300, end: 360 }, { start: 360, end: 420 });
+  const quiet = await run({ file, windows, fps: 0.15, maxEdge: 240 });
+  assert.match(quiet.content[0].text, /Audio compressed .*Opus 96 kb\/s.*A,B\./);
+  assert.deepEqual(audio().map((ogg: Buffer) => ogg.includes("OpusHead")), [true, true, false, false]);
 });
 
 test("long intervals default to packet analysis and share a single frame allowance when batched", async t => {
