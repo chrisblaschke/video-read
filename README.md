@@ -20,7 +20,7 @@ Decoding, OCR and transcription run locally. **Pi sends selected media and text 
 
 ## Requirements and install
 
-Use Node.js **22.6+**, `ffmpeg` and `ffprobe` **6+**. Use trusted local MP4/MOV, Matroska/WebM or AVI files. Search backends are optional.
+Use Node.js **22.6+**, `ffmpeg` and `ffprobe` **6+**. Use trusted local MP4/MOV, Matroska/WebM, AVI, MPEG-TS/PS, FLV, WMV/ASF, Ogg or GIF files. Search backends are optional.
 
 | Platform | Media tools | Local search |
 | --- | --- | --- |
