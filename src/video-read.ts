@@ -65,11 +65,11 @@ const frameCount = (seconds: number, fps: number) => Math.max(1, Math.ceil(secon
 
 // A uniform rate can only cross a frame limit at n / seconds. Check those
 // boundaries, including each window's rounding, rather than dividing by total time.
-function uniformFps(visual: { seconds: number; limit: number }[]) {
+function uniformFps(visual: { seconds: number; limit: number }[], budget: number) {
 	const rates = visual.flatMap(p => Array.from({ length: p.limit }, (_, i) => Math.min(60, (i + 1) / p.seconds)));
 	return rates.sort((a,b) => b - a).find(fps => {
 		const counts = visual.map(p => frameCount(p.seconds, fps));
-		return counts.every((n,i) => n <= visual[i].limit) && counts.reduce((a,b) => a+b, 0) <= batchFrames &&
+		return counts.every((n,i) => n <= visual[i].limit) && counts.reduce((a,b) => a+b, 0) <= budget &&
 			counts.reduce((sum,n,i) => sum + (visual[i].limit === maxLarge ? n : 0), 0) <= batchLarge;
 	});
 }
@@ -78,7 +78,7 @@ function silentVideo(meta: VideoMeta) {
 	return `No audio track in this video (duration: ${meta.duration === null ? "unknown" : meta.duration + "s"}, video: ${meta.width}x${meta.height}, 0 audio streams). Use frames or storyboard.`;
 }
 
-function planWindows(args: VideoArgs, meta: VideoMeta, streamError?: string) {
+function planWindows(args: VideoArgs, meta: VideoMeta, framesLeft: number, streamError?: string) {
 	if (args.windows !== undefined && (!Array.isArray(args.windows) || !args.windows.length || args.windows.length > maxWindows ||
 		["start", "end"].some(k => Object.hasOwn(args, k))))
 		throw new VideoError(`Give 1–${maxWindows} windows instead of top-level start/end.`);
@@ -89,19 +89,20 @@ function planWindows(args: VideoArgs, meta: VideoMeta, streamError?: string) {
 		const { start, end: requestedEnd, mode = args.mode ?? "both" } = w;
 		const id = String.fromCharCode(65 + index), name = `Window ${id}`;
 		const defaults = mode === "audio" ? w : args;
-		const { crop = defaults.crop, maxEdge = defaults.maxEdge ?? (crop ? 640 : 384), fps: rate = defaults.fps } = w;
+		const { crop = defaults.crop, maxEdge: edge = defaults.maxEdge ?? (crop ? 640 : 384), fps: rate = defaults.fps } = w;
 		if (mode !== "frames" && mode !== "both" && mode !== "audio") {
 			issues.push(`${name}: Invalid window mode.`);
 			return;
 		}
 		const faults: string[] = [];
 		if (mode === "audio" && (crop || w.fps !== undefined || w.maxEdge !== undefined)) faults.push("Frame options require video frames.");
-		if (!Number.isInteger(maxEdge) || maxEdge < 64 || maxEdge > 1600) faults.push("maxEdge must be 64–1600 pixels.");
+		if (!Number.isInteger(edge) || edge < 64) faults.push("maxEdge must be an integer of at least 64 pixels.");
+		const maxEdge = Math.min(edge, 1920);
 		try { validateCrop(crop, meta); } catch (e) {
 			if (!(e instanceof VideoError)) throw e;
 			faults.push(e.message);
 		}
-		if (rate !== undefined && !(Number.isFinite(rate) && rate > 0 && rate <= 60)) faults.push("Choose fps above 0 and at most 60.");
+		if (rate !== undefined && !(Number.isFinite(rate) && rate > 0)) faults.push("Choose fps above 0.");
 		if (start === undefined || requestedEnd === undefined || !Number.isFinite(start) || !Number.isFinite(requestedEnd) || start < 0) {
 			issues.push(`${name}: Supply both start and end in source seconds.`, ...faults);
 			return;
@@ -111,12 +112,13 @@ function planWindows(args: VideoArgs, meta: VideoMeta, streamError?: string) {
 		if (!(seconds >= .001 && seconds <= maxSeconds))
 			faults.push(`${mode}: choose 0.001–${maxSeconds} seconds inside the recording (duration: ${meta.duration ?? "unknown"}).`);
 		const limit = maxEdge > 640 ? maxLarge : maxFrames;
-		const fps = rate ?? Math.min(2, limit / seconds);
+		const fps = rate === undefined ? Math.min(2, limit / seconds) : Math.min(rate, 60);
 		const count = mode !== "audio" && seconds > 0 && fps > 0 && Number.isFinite(fps) ? frameCount(seconds, fps) : 0;
 		if (count > limit) faults.push(`${count} frames; max ${limit} frames per window at this size.`);
 		const label = `${name} [${start},${end}):`;
 		if (faults.length) issues.push(label, ...faults);
 		return { id, start, end, seconds, clipped: end < requestedEnd, mode, crop, maxEdge, fps, count,
+			edgeClampedFrom: edge > maxEdge ? edge : undefined, fpsClampedFrom: rate !== undefined && rate > fps ? rate : undefined,
 			label: args.windows ? label : undefined, limit, automatic: rate === undefined };
 	}).filter(p => p !== undefined);
 	if (!streamError && !meta.audioStreams && windows.some(w => (w.mode ?? args.mode) === "audio")) issues.push(silentVideo(meta));
@@ -128,20 +130,25 @@ function planWindows(args: VideoArgs, meta: VideoMeta, streamError?: string) {
 	const visual = plans.filter(p => p.mode !== "audio" && p.seconds > 0);
 	const large = visual.filter(p => p.limit === maxLarge);
 	// Explicit counts are binding. Each automatic window needs just one slot to fit.
-	let frameOverflow = visual.some(p => p.count > p.limit || p.fps > 60);
-	function checkBatch(group: typeof visual, budget: number) {
+	let frameOverflow = visual.some(p => p.count > p.limit);
+	const budget = Math.min(framesLeft, batchFrames);
+	function checkBatch(group: typeof visual, limit: number, largeOnly = false) {
 		const needed = group.reduce((n,p) => n + (p.automatic ? 1 : p.count), 0);
-		if (windows.length > 1 && needed > budget) {
-			frameOverflow = true;
+		if (needed <= limit) return;
+		frameOverflow = true;
+		if (!largeOnly && limit < batchFrames) {
+			issues.push(`Video budget reached: ${needed} frames required, ${framesLeft} left this request.`);
+		} else if (windows.length > 1) {
 			const counts = group.map(p => `${p.id}:${p.automatic ? "auto" : p.count}`).join(", ");
-			issues.push(`${needed} frames required (${counts}); max ${budget} frames across windows${budget === batchLarge ? " above 640px" : ""}.`);
+			issues.push(`${needed} frames required (${counts}); max ${limit} frames across windows${largeOnly ? " above 640px" : ""}.`);
 		}
 	}
-	checkBatch(large, batchLarge);
-	checkBatch(visual, batchFrames);
+	checkBatch(large, batchLarge, true);
+	checkBatch(visual, budget);
 	if (issues.length) {
-		if (frameOverflow)
-			issues.push(`Shorten intervals or use uniform fps <= ${uniformFps(visual)} for all visual windows.`);
+		// Round down: rounding to nearest can add a frame on retry.
+		const rate = frameOverflow && uniformFps(visual, budget);
+		if (rate && rate >= 1e-6) issues.push(`Shorten intervals or use uniform fps <= ${Math.floor(rate * 1e6) / 1e6} for all visual windows.`);
 		throw new VideoError(issues.join(" "));
 	}
 	// Keep explicit rates. Share the high-resolution allowance first, then the
@@ -157,7 +164,7 @@ function planWindows(args: VideoArgs, meta: VideoMeta, streamError?: string) {
 		return count;
 	}
 	fit(large, batchLarge);
-	return { plans, count: fit(visual, batchFrames) };
+	return { plans, count: fit(visual, budget) };
 }
 
 async function search(path: string, meta: VideoMeta, args: VideoArgs, start: number, end: number, signal?: AbortSignal) {
@@ -251,7 +258,9 @@ export function videoReader() {
 				charge(receiptBytes(message));
 				const frames = blocks.reduce((n,b) => n + b.frames.length, 0);
 				const sheets = blocks.filter(b => b.sheet).length;
-				if (frames > framesLeft || frames > batchFrames || sheets > sheetsLeft) throw new VideoError("Video budget reached for this request.");
+				// Library callers can have concurrent reads with the same initial allowance.
+				if (frames > framesLeft || frames > batchFrames || sheets > sheetsLeft || bytes > bytesLeft)
+					throw new VideoError("Video budget reached for this request.");
 				framesLeft -= frames;
 				sheetsLeft -= sheets;
 				bytesLeft -= bytes;
@@ -282,8 +291,8 @@ export function videoReader() {
 				return finish(`Storyboard [${start},${end}) ${sampling} ${layout}, ${totalMoments}/${samples} moments: ${map.join(" ")}`,
 					sheets.map(s => ({ label: `Sheet ${s.index+1}`, sheet: s.data, frames: [] })));
 			}
-			const { plans, count } = planWindows(args, meta, streamError);
-			if (count > framesLeft || !allowance) throw new VideoError("Video budget reached for this request. Report inspected intervals and gaps.");
+			const { plans, count } = planWindows(args, meta, framesLeft, streamError);
+			if (!allowance) throw new VideoError("Video budget reached for this request. Report inspected intervals and gaps.");
 			charge(1024 + plans.length * 512 + count * 256);
 			const results = await Promise.all(plans.map(async p => {
 				const { start, end, seconds, crop, maxEdge, mode } = p;
@@ -299,6 +308,7 @@ export function videoReader() {
 				const summary = JSON.stringify({
 					window: p.label ? undefined : [start, end], clippedAtEnd: p.clipped || undefined,
 					...(mode === "audio" ? {} : { framePTS: frames.map(f => Number(f.timestamp.toFixed(3))), crop, maxEdge }),
+					edgeClampedFrom: p.edgeClampedFrom, fpsClampedFrom: p.fpsClampedFrom, fps: p.fpsClampedFrom ? p.fps : undefined,
 					audio: mode === "frames" ? "not requested" : !meta.audioStreams ? "no audio track" :
 						{ stream, present: spans, missing: missing(spans, start, end) },
 				});
