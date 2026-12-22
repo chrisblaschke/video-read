@@ -148,3 +148,10 @@ test("one-off changes of up to 7 s, long holds and unindexed starts all work", a
   setTimeout(() => abort.abort(new Error("/private/reason")), 30);
   await assert.rejects(pending, { name: "AbortError", message: "Video read cancelled" });
 });
+
+test("a light that blinks all the time is not a brief change, but a pop-up beside it is", async t => {
+  const { path, meta } = await fixture(t, "testsrc2=s=320x180:r=10:d=120,drawbox=color=gray:t=fill,"
+    + "drawbox=x=200:y=100:w=60:h=40:color=white:t=fill:enable='lt(mod(t,3),1)',drawbox=x=40:y=40:w=60:h=30:color=red:t=fill:enable='between(t,60.5,63)'");
+  const { changes } = await briefChanges(path, meta, {});
+  assert.ok(changes.length && changes.every(c => c.time >= 60 && c.time <= 63.5), JSON.stringify(changes));
+});

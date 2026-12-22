@@ -101,8 +101,9 @@ export async function briefChanges(path: string, meta: VideoMeta, opts: Range & 
 		const lag = Math.max(1, Math.round(seconds * rate)), first = lag, last = count - lag;
 		if (last <= first) break;
 		const row = new Uint8Array(cells), usual = new Float32Array(cells), counts = new Uint16Array(cells * 256);
-		// The strongest change at each spot, when it last showed, and the strongest at any other time.
-		const most = new Uint8Array(cells), seen = new Int32Array(cells), other = new Uint8Array(cells);
+		// The strongest change at each spot, when it began, and the strongest at any other time.
+		// One steady change shows for at most the lag, so anything later is another one.
+		const most = new Uint8Array(cells), began = new Int32Array(cells), other = new Uint8Array(cells);
 		// How far the middle frame stands out from both neighbours, beyond their own difference.
 		function compare(i: number) {
 			const m = i * cells, b = m - lag * cells, e = m + lag * cells;
@@ -118,9 +119,12 @@ export async function briefChanges(path: string, meta: VideoMeta, opts: Range & 
 				const x = row[c];
 				counts[c * 256 + x]++;
 				if (x <= other[c]) continue;
-				if (i - seen[c] <= lag && most[c]) { seen[c] = i; if (x > most[c]) most[c] = x; }
-				else if (x > most[c]) { other[c] = most[c]; most[c] = x; seen[c] = i; }
-				else other[c] = x;
+				const later = i - began[c] > lag;
+				if (x > most[c]) {
+					if (later) other[c] = most[c];
+					most[c] = x;
+					began[c] = i;
+				} else if (later) other[c] = x;
 			}
 			await rest();
 		}
