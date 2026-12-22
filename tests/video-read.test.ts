@@ -641,7 +641,7 @@ test("search returns ranked local OCR and ASR leads with verification guidance",
   const { file, ctx: { cwd }, run, media } = fixture(t);
   const old = { ...process.env };
   t.after(() => {
-    for (const name of ["PATH", "TMPDIR", "WHISPER_CLI", "VIDEO_READ_FASTER_WHISPER_MODEL", "VIDEO_READ_WHISPER_MODEL"]) {
+    for (const name of ["PATH", "HOME", "TMPDIR", "WHISPER_CLI", "VIDEO_READ_FASTER_WHISPER_MODEL", "VIDEO_READ_WHISPER_MODEL"]) {
       if (old[name] === undefined) delete process.env[name];
       else process.env[name] = old[name];
     }
@@ -650,7 +650,7 @@ test("search returns ranked local OCR and ASR leads with verification guidance",
     const path = old.PATH!.split(delimiter).map(dir => join(dir, tool)).find(existsSync)!;
     symlinkSync(path, join(cwd, tool));
   }
-  Object.assign(process.env, { PATH: cwd, TMPDIR: cwd, WHISPER_CLI: "", VIDEO_READ_FASTER_WHISPER_MODEL: join(cwd,"absent"), VIDEO_READ_WHISPER_MODEL: join(cwd,"ggml-base.en.bin") });
+  Object.assign(process.env, { PATH: cwd, HOME: cwd, TMPDIR: cwd, WHISPER_CLI: "", VIDEO_READ_FASTER_WHISPER_MODEL: join(cwd,"absent"), VIDEO_READ_WHISPER_MODEL: join(cwd,"ggml-base.en.bin") });
   writeFileSync(join(cwd, "ggml-base.en.bin"), "test model");
   writeFileSync(join(cwd, "tesseract"), `#!${process.execPath}\nprocess.stdout.write(require("node:fs").readFileSync(0,"utf8").trim().split("\\n").map(() => "Chapter Two " + "x".repeat(300)).join("\\f"));`, { mode: 0o700 });
   writeFileSync(join(cwd, "whisper-cli"), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1)+'.json', JSON.stringify({

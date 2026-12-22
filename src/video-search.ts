@@ -686,6 +686,7 @@ while let line = readLine() {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["en-US"]
+        if #available(macOS 13.0, *) { request.automaticallyDetectsLanguage = CommandLine.arguments.count > 1 }
         request.usesLanguageCorrection = false
         guard let data = Data(base64Encoded: line) else { exit(1) }
         try VNImageRequestHandler(data: data, options: [:]).perform([request])
@@ -854,10 +855,13 @@ for line in sys.stdin:
 `;
 const rapidHash = createHash("sha256").update(rapidSource).digest("hex").slice(0, 16);
 
-async function ocrBackends(signal?: AbortSignal) {
+async function ocrBackends(query: string, signal?: AbortSignal) {
 	if (process.platform === "darwin") {
 		const bin = await vision(signal);
-		if (bin) return [{ backend: "vision", version: visionHash, bin, args: [], shards: 4, lines: true, warm: true }];
+		// "en-US" reads Latin and Cyrillic. Detecting the language adds other scripts but takes
+		// several times longer, so do that only when the query is in one of them.
+		const args = /[^\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Common}\p{Script=Inherited}]/u.test(query) ? ["detect-language"] : [];
+		if (bin) return [{ backend: "vision", version: [visionHash, ...args], bin, args, shards: 4, lines: true, warm: true }];
 	}
 	const out: Ocr[] = [], bin = executable("tesseract"), pin = process.env.VIDEO_READ_OCR_PYTHON;
 	const python = process.platform === "linux" || pin ? pythons("rapidocr", pin).find(path => pin || path !== executable("python3")) : undefined;
@@ -901,7 +905,7 @@ export async function searchVideoText(opts: Search & { maxCandidates?: number; m
 	const { signal, maxCandidates = 64, limit = 8 } = opts;
 	let frames: Awaited<ReturnType<typeof extract>> | undefined;
 	if (!Number.isSafeInteger(maxCandidates) || maxCandidates < 1 || maxCandidates > 256) throw new VideoError("Invalid OCR candidate budget");
-	const backends = await ocrBackends(signal);
+	const backends = await ocrBackends(opts.query, signal);
 	if (!backends.length) return { hits: [], indexedFrames: 0, cached: false, backend: "unavailable",
 		unavailable: "Install macOS Command Line Tools for Vision OCR or install tesseract." };
 	const indexes = backends.map(ocr => {

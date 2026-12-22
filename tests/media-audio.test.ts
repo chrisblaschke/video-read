@@ -170,6 +170,7 @@ test("absence is distinct from invalid requests, decoder failures and aborts", a
 });
 
 test("Ogg Vorbis block switches at sharp sounds don't cut the audio or invent gaps", async t => {
+  if (!/ libvorbis /.test(ffmpeg(["-hide_banner", "-encoders"]).toString())) return t.skip("this FFmpeg can't encode Vorbis");
   const dir = mkdtempSync(join(tmpdir(), "video-vorbis-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const clicks = join(dir, "clicks.ogg");
