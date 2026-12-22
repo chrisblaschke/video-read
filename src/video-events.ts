@@ -83,7 +83,7 @@ export async function briefChanges(path: string, meta: VideoMeta, opts: Range & 
 	// Without an index, a seek can land between keyframes: start early and drop the extra.
 	const lead = meta.preroll ? Math.min(start, 30) : 0;
 	const rate = Math.min(5, 9000 / span), cells = grid.width * grid.height * 3 / 2;
-	const { stdout: decoded } = await runVideoTool("ffmpeg", ["-nostdin", ...videoInput, "-threads", "8", "-ss", ffmpegTime(start - lead), "-t", ffmpegTime(span + lead),
+	const { stdout: decoded } = await runVideoTool("ffmpeg", ["-nostdin", ...videoInput, ...(meta.width * meta.height > 9e6 ? [] : ["-threads", "8"]), "-ss", ffmpegTime(start - lead), "-t", ffmpegTime(span + lead),
 		"-i", path, "-map", `0:${meta.streamIndex}`, "-vf", `fps=${rate}:start_time=0,scale=${grid.width}:${grid.height}:flags=area,format=yuv420p`,
 		"-frames:v", String(Math.ceil((span + lead) * rate) + 1), "-f", "rawvideo", "pipe:1"], signal,
 		{ maxBuffer: (Math.ceil((span + lead) * rate) + 2) * cells, timeout: 20_000, partial: true, failure: "Cannot compare video frames" });

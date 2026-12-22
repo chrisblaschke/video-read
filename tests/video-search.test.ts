@@ -678,6 +678,11 @@ test("failed and cancelled ASR discard temporary PCM and never cache partial wor
 	assert.deepEqual(readdirSync(cache), []);
 	mock("whisper-cli", "setInterval(()=>{}, 10000)");
 	await assert.rejects(searchVideoSpeech({ ...opts, signal: AbortSignal.timeout(150) }), { name: "TimeoutError" });
+	// Aborted during the last fallback decode, where nothing else catches the reason.
+	mock("ffmpeg", "if (process.argv.includes('-xerror')) process.exit(1); setInterval(()=>{}, 10000)");
+	const abort = new AbortController();
+	setTimeout(() => abort.abort(new Error("/private/reason")), 300);
+	await assert.rejects(searchVideoSpeech({ ...opts, signal: abort.signal }), { name: "AbortError", message: "Video read cancelled" });
 	assert.deepEqual(readdirSync(cache), []);
 	await assert.rejects(searchVideoSpeech({ ...opts, stream: 12 }), /^Error: Audio stream decode failed$/);
 	assert.deepEqual(readdirSync(cache), []);

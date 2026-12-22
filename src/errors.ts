@@ -4,5 +4,7 @@ export class VideoError extends Error {}
 
 export const cancelled = (name = "AbortError") => new DOMException("Video read cancelled", name);
 export function throwIfAborted(signal?: AbortSignal) {
-	if (signal?.aborted) throw cancelled(signal.reason?.name === "TimeoutError" ? "TimeoutError" : "AbortError");
+	if (signal?.aborted) throw aborted(signal);
 }
+// Keep only whether it was a timeout: the caller's reason can hold private text.
+export const aborted = (signal: AbortSignal) => cancelled(signal.reason?.name === "TimeoutError" ? "TimeoutError" : "AbortError");

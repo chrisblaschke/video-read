@@ -1,6 +1,6 @@
 // Discovery leads only. The caller authorizes a local file. Never pass its path to
 // an inference engine: the only inputs to OCR/ASR are decoded JPEGs or PCM.
-import { throwIfAborted, VideoError } from "./errors.ts";
+import { aborted, throwIfAborted, VideoError } from "./errors.ts";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -124,7 +124,7 @@ function run(bin: string, args: string[], task: string, signal?: AbortSignal, ti
 		const proc = execFile(bin, args, { signal, timeout, killSignal: "SIGKILL", maxBuffer: 48 * 1024 ** 2,
 			env: { ...process.env, ...env, HF_HUB_OFFLINE: "1", OMP_THREAD_LIMIT: String(threads) } }, (err, stdout, stderr) => {
 			// Never surface argv, decoder diagnostics, or media bytes to tool history.
-			if (signal?.aborted) return fail(signal.reason);
+			if (signal?.aborted) return fail(aborted(signal));
 			if (err) {
 				if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return fail(new VideoError(`${task} exceeded output limit`));
 				if (err.killed || err.code === "ETIMEDOUT") return fail(new VideoError(`${task} timed out`));
