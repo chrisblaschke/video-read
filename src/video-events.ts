@@ -1,5 +1,5 @@
 // Packet size reflects the encoder as well as motion; these are leads, not labels.
-import { VideoError } from "./errors.ts";
+import { throwIfAborted, VideoError } from "./errors.ts";
 import { ffmpegTime } from "./media-audio.ts";
 import { cancelled, runVideoTool, videoClock, videoInput, type VideoMeta } from "./video-frames.ts";
 
@@ -91,7 +91,7 @@ export async function briefChanges(path: string, meta: VideoMeta, opts: Range & 
 	async function rest() {
 		if (performance.now() - rested < 15) return;
 		await new Promise(resolve => setImmediate(resolve));
-		signal?.throwIfAborted();
+		throwIfAborted(signal);
 		rested = performance.now();
 	}
 	for (const seconds of [1, 2, 4, 8]) {

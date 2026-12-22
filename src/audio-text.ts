@@ -25,7 +25,7 @@ export async function audioText(path: string, stream: number, blocks: VideoBlock
 		}
 	}
 	const transcribe = (range: { start?: number; end?: number }) => searchVideoSpeech({ file: path, query: "*", stream, signal, ...range });
-	let track: ReturnType<typeof transcribe> | undefined; // Shared by every window, including a failure.
+	let track: Promise<Awaited<ReturnType<typeof transcribe>> | undefined> | undefined; // Shared by every window, including a failure.
 	// One at a time: every transcription loads its own model.
 	for (const { label, start, end } of windows) {
 		let speechPossible = true;
@@ -41,7 +41,13 @@ export async function audioText(path: string, stream: number, blocks: VideoBlock
 			return `(${times.length}/${events.length}) ${JSON.stringify(times)}; silence ${JSON.stringify(silence.slice(0, 24).map(s => [s.start, s.end]))}`;
 		});
 		const speech = !speechPossible ? "skipped: no sound above -45 dBFS lasts 0.2 s" : await estimate(async () => {
-			const { segments = [], backend, note, unavailable } = await (whole ? track ??= transcribe({}) : transcribe({ start, end }));
+			track ??= whole ? transcribe({}).catch(error => {
+				if (signal?.aborted || !(error instanceof VideoError)) throw error;
+				return undefined;
+			}) : Promise.resolve(undefined);
+			const all = await track;
+			// The CPU takes 15 minutes at most, so a long track can fail where its windows won't.
+			const { segments = [], backend, note, unavailable } = all && !all.unavailable ? all : await transcribe({ start, end });
 			if (unavailable) return `unavailable (${unavailable})`;
 			const spoken = segments.filter(s => s.start < end && s.end > start)
 				.map(s => `[${seconds(s.start)},${seconds(s.end)}) ${JSON.stringify(s.text)}`);

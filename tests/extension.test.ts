@@ -240,6 +240,22 @@ test("failed transcription still delivers the frames, and says so", async t => {
 	assert.equal(images(contextOf(hooks, ctx, "a")![1]), 2);
 });
 
+test("a track too long to transcribe whole still gets its windows, and a cancelled read keeps its reason private", async t => {
+	const { read, recording, ctx, cwd } = setup(t);
+	fakeWhisper(t, cwd);
+	// Fail on the 2 s track, as the CPU does past 15 minutes, but not on a 1 s window.
+	const cli = join(cwd, "short-only");
+	writeFileSync(cli, `#!/bin/sh\nfor a in "$@"; do case "$a" in *.wav) [ $(wc -c < "$a") -gt 40000 ] && exit 1;; esac; done\nexec ${process.env.WHISPER_CLI} "$@"\n`, { mode: 0o755 });
+	process.env.WHISPER_CLI = cli;
+	recording();
+	ctx.model = claude;
+	const { content: [{ text }] } = await read("a");
+	assert.match(text, /"Dock seven\."/);
+	assert.doesNotMatch(text, /unavailable/);
+	const reader = videoReader(), abort = AbortSignal.abort(new Error("/private/reason"));
+	await assert.rejects(reader(join(cwd, "source-sentinel ; $recording.mkv"), "id", { file: "x", start: 0, end: 1 }, abort), { name: "AbortError", message: "Video read cancelled" });
+});
+
 test("text-only models get text, never a claim that they saw frames", async t => {
 	const { tools, hooks, read, recording, ctx, cwd } = setup(t);
 	fakeWhisper(t, cwd);

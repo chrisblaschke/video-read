@@ -206,12 +206,13 @@ export default function registerVideoRead(pi: VideoReadHost) {
 			const clip = await mediaClip(ctx.cwd, args);
 			// Never charge a late read to the next request's reader.
 			stop.throwIfAborted();
-			const result = await video(clip.path, clip.identity, args, stop);
+			const native = hears(ctx.model);
+			const result = await video(clip.path, clip.identity, args, stop, { rawAudio: native });
 			const after = await mediaClip(ctx.cwd, args);
 			stop.throwIfAborted();
 			if (after.path !== clip.path || after.identity !== clip.identity) throw new VideoError("Recording changed during decoding.");
 			if (!result.blocks) return { content: [{ type: "text" as const, text: result.receipt }], details: {} };
-			const { stream } = clip, native = hears(ctx.model);
+			const { stream } = clip;
 			let { blocks } = result;
 			let audio = 0, images = 0, bytes = 0;
 			for (const block of blocks) {
@@ -222,8 +223,6 @@ export default function registerVideoRead(pi: VideoReadHost) {
 			let text = result.receipt;
 			if (!native && audio) {
 				text += "\n" + await audioText(clip.path, stream, blocks, stop);
-				// Never sent, so don't hold it or count it.
-				bytes -= blocks.reduce((n,b) => n + (b.audio?.ogg.length ?? 0), 0);
 				blocks = blocks.map(b => ({ ...b, audio: undefined }));
 			}
 			stop.throwIfAborted();

@@ -1,6 +1,6 @@
 // Trusted, already-authorized local files only. The allowlists exclude playlists,
 // image sequences and network protocols; they do not sandbox a native decoder.
-import { VideoError } from "./errors.ts";
+import { cancelled, VideoError } from "./errors.ts";
 import { cpus } from "node:os";
 import { execFile } from "node:child_process";
 import { ffmpegTime } from "./media-audio.ts";
@@ -31,7 +31,7 @@ export const videoInput = [
 ];
 
 const decodeFailure = "Cannot decode video frames (requires FFmpeg 6+)";
-export const cancelled = () => new DOMException("Video read cancelled", "AbortError");
+export { cancelled };
 
 export function runVideoTool(tool: "ffprobe" | "ffmpeg", args: string[], signal?: AbortSignal,
 	options: { stdin?: Buffer; maxBuffer?: number; failure?: string; timeout?: number; partial?: boolean; enough?: (chunk: string) => boolean } = {}) {

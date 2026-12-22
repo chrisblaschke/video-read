@@ -503,6 +503,11 @@ test("only overflow uses Opus, sized across all 240 s and 36 frames or one 300 s
   assert.ok(audio()[0].includes("OpusHead"));
   assert.ok(JSON.stringify(media()).length < 6 * 1024 * 1024);
   done();
+  // Sound that is never sent is neither compressed nor charged.
+  const { receipt, blocks } = await videoReader()(file, "id", { file, mode: "audio", start: 0, end: 300 }, undefined, { rawAudio: false });
+  assert.doesNotMatch(receipt, /compressed/);
+  assert.match(receipt, /24\.00 MiB/);
+  assert.deepEqual(blocks![0].audio!.spans, [[0, 300]]);
   const windows = Array.from({ length: 4 }, (_, i) => ({ start: i * 60, end: (i+1) * 60 }));
   const mixed = await run({ file, windows, fps: 0.15, maxEdge: 240 });
   assert.deepEqual(mixed.details.astraMedia, { frames: 36, audio: 4 });

@@ -1,5 +1,5 @@
 // Trusted local recordings only. Keep encoded media separate from the text receipt.
-import { VideoError } from "./errors.ts";
+import { throwIfAborted, VideoError } from "./errors.ts";
 export { VideoError };
 import { compressAudio, decodeAudio, NoAudioError } from "./media-audio.ts";
 import { analyzeAudioEvents, analyzePacketStats, briefChanges, maxChangeSpan } from "./video-events.ts";
@@ -195,7 +195,7 @@ async function events(path: string, meta: VideoMeta, args: VideoArgs, start: num
 	const [packet, brief, audio] = await Promise.all([
 		kind !== "audio" && analyzePacketStats(path, meta, { start, end, limit: Math.min(12, Math.ceil((end - start) / 6)), minSpacing: Math.min(15, Math.max(1,(end-start)/24)) }, signal),
 		// Optional: never fail the other leads for it.
-		kind !== "audio" && end - start <= maxChangeSpan && briefChanges(path, meta, { start, end }, signal).catch(() => { signal.throwIfAborted(); return undefined; }),
+		kind !== "audio" && end - start <= maxChangeSpan && briefChanges(path, meta, { start, end }, signal).catch(() => { throwIfAborted(signal); return undefined; }),
 		kind !== "packet" && analyzeAudioEvents(path, meta, { start, end, stream: args.stream, dense: args.dense }, signal),
 	]);
 	const lines = [`Event leads [${start},${end}) in seconds${args.dense && kind !== "packet" ? " (dense: 50 ms spacing)" : ""}. Verify with native video_read.`];
@@ -221,7 +221,8 @@ async function events(path: string, meta: VideoMeta, args: VideoArgs, start: num
 export function videoReader() {
 	const sources = new Map<string, { identity: string; meta: VideoMeta; shown: boolean }>();
 	let framesLeft = 192, sheetsLeft = 24, bytesLeft = requestBytes;
-	return async (path: string, identity: string, args: VideoArgs, signal?: AbortSignal): Promise<Result> => {
+	// rawAudio: false drops the encoded sound but keeps its spans, for callers that send a transcript instead.
+	return async (path: string, identity: string, args: VideoArgs, signal?: AbortSignal, { rawAudio = true } = {}): Promise<Result> => {
 		const { stream = 0 } = args;
 		const searchOpts = args.kind !== undefined || args.query !== undefined;
 		const mode = args.mode ?? (searchOpts ? "search" : args.samples !== undefined ? "storyboard" : args.eventKind !== undefined ? "events" : "both");
@@ -259,7 +260,7 @@ export function videoReader() {
 		}
 		const receiptBytes = (message: string) => Buffer.byteLength(JSON.stringify(prefix + message));
 		function finish(message: string, blocks?: VideoBlock[]): Result {
-			signal?.throwIfAborted();
+			throwIfAborted(signal);
 			const receipt = prefix + message;
 			const media = blocks?.some(b => b.audio || b.frames.length || b.sheet);
 			if (media && blocks) {
@@ -315,7 +316,7 @@ export function videoReader() {
 				if (spans.length > 64) throw new VideoError("Many audio gaps. Inspect a shorter interval.");
 				// Optional context: never fail a finished read for it.
 				const held = mode !== "audio" && (frames[0]?.timestamp ?? end) - start > (frames.length ? 1 : 0)
-					? await heldSince(path, meta, start, stop).catch(() => { stop.throwIfAborted(); return undefined; }) : undefined;
+					? await heldSince(path, meta, start, stop).catch(() => { throwIfAborted(stop); return undefined; }) : undefined;
 				const summary = JSON.stringify({
 					window: p.label ? undefined : [start, end], clippedAtEnd: p.clipped || undefined,
 					...(mode === "audio" ? {} : { framePTS: frames.map(f => printTime(f.timestamp)), crop, maxEdge }),
@@ -331,6 +332,7 @@ export function videoReader() {
 			const message = results.map(r => r.message).join("\n");
 			// Decide once, in input order, after every JPEG, receipt and FLAC is sized.
 			const clips = blocks.flatMap(({ audio }, i) => audio ? [{ audio, id: plans[i].id }] : []);
+			if (!rawAudio) for (const { audio } of clips) audio.ogg = "";
 			const total = clips.reduce((n,c) => n + c.audio.ogg.length, 0);
 			const available = allowance - bytes - receiptBytes(message);
 			for (const kbps of [96, 48] as const) {

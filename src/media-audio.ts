@@ -1,5 +1,5 @@
 // Local files only. The caller authorizes the path and owns replay/coverage state.
-import { VideoError } from "./errors.ts";
+import { cancelled, throwIfAborted, VideoError } from "./errors.ts";
 import { execFile } from "node:child_process";
 
 // FFmpeg parses decimal seconds into signed 64-bit microseconds, not exponents.
@@ -36,13 +36,13 @@ function finalGranule(ogg: Buffer) {
 // Only for over-budget calls. Reuse the already aligned, tag-free mono FLAC;
 // never seek or resample the source a second time. libopus is optional.
 export async function compressAudio(audio: { ogg: string; duration: number }, kbps: 48 | 96, signal: AbortSignal) {
-	signal.throwIfAborted();
+	throwIfAborted(signal);
 	const args = ["-nostdin", "-loglevel", "error", "-xerror", "-f", "ogg", "-i", "pipe:0",
 		"-c:a", "libopus", "-b:a", `${kbps}k`, "-vbr", "off", "-f", "ogg", "pipe:1"];
 	const data = await new Promise<Buffer | undefined>((resolve, reject) => {
 		const child = execFile(process.env.FFMPEG || "ffmpeg", args, { signal, timeout: 30_000, killSignal: "SIGKILL",
 			encoding: "buffer", maxBuffer: audio.ogg.length }, (err, data) => {
-			if (signal.aborted) return reject(signal.reason);
+			if (signal.aborted) return reject(cancelled());
 			resolve(err ? undefined : data);
 		});
 		// An abort or unavailable encoder can close the pipe first. Let the exit callback settle it.
@@ -89,7 +89,7 @@ function slips(stats: string) {
 
 export async function decodeAudio({ path, stream, offset, seconds }: Clip, signal?: AbortSignal, tolerance = jitter):
 	Promise<{ ogg: string; delay: number; duration: number; spans: Span[] }> {
-	signal?.throwIfAborted();
+	throwIfAborted(signal);
 	if (!Number.isInteger(stream) || stream < 0 || stream > 0x7fffffff) throw new VideoError("Invalid audio stream index");
 	if (!Number.isFinite(offset) || offset < 0 || !(seconds >= 0.001 && seconds <= 600)) throw new VideoError("Invalid audio window");
 	const samples = Math.floor(seconds * rate);
@@ -110,7 +110,7 @@ export async function decodeAudio({ path, stream, offset, seconds }: Clip, signa
 	const { data, stats } = await new Promise<{ data: Buffer; stats: string }>((resolve, reject) => {
 		execFile(process.env.FFMPEG || "ffmpeg", args, { signal, timeout: 30_000, killSignal: "SIGKILL", encoding: "buffer",
 			maxBuffer: Math.ceil(seconds * 36000) + 65536 }, (err, data, stderr) => {
-			if (signal?.aborted) return reject(signal.reason);
+			if (signal?.aborted) return reject(cancelled());
 			const stats = stderr.toString();
 			if (!err) return resolve({ data, stats });
 			if (err.code === "ENOENT") return reject(new VideoError("Install ffmpeg to decode audio"));

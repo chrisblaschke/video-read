@@ -1,6 +1,6 @@
 // Discovery leads only. The caller authorizes a local file. Never pass its path to
 // an inference engine: the only inputs to OCR/ASR are decoded JPEGs or PCM.
-import { VideoError } from "./errors.ts";
+import { throwIfAborted, VideoError } from "./errors.ts";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -31,7 +31,7 @@ interface TextResult extends Status {
 }
 
 function validate({ start = 0, end, limit = 8, signal, query }: Search) {
-	signal?.throwIfAborted();
+	throwIfAborted(signal);
 	if (!Number.isFinite(start) || start < 0 || (end !== undefined && (!Number.isFinite(end) || end <= start)) ||
 		!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || typeof query !== "string" || query.length > 512) {
 		throw new VideoError("Invalid search window, query or limit");
@@ -119,7 +119,7 @@ function executable(name: string) {
 
 function run(bin: string, args: string[], task: string, signal?: AbortSignal, timeout = 30_000,
 	{ input, threads = 1, diagnostics = false, env }: { input?: string | Buffer; threads?: number; diagnostics?: boolean; env?: NodeJS.ProcessEnv } = {}) {
-	signal?.throwIfAborted();
+	throwIfAborted(signal);
 	return new Promise<string>((ok, fail) => {
 		const proc = execFile(bin, args, { signal, timeout, killSignal: "SIGKILL", maxBuffer: 48 * 1024 ** 2,
 			env: { ...process.env, ...env, HF_HUB_OFFLINE: "1", OMP_THREAD_LIMIT: String(threads) } }, (err, stdout, stderr) => {
@@ -187,28 +187,30 @@ function alternatives(query: string) {
 // "twenty-five" and "25" should match whichever form ASR or the query uses.
 const units = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(" ");
 const tens = "twenty thirty forty fifty sixty seventy eighty ninety".split(" ");
-function spoken(text: string) {
-	const out: string[] = [];
+function numbers(tokens: string[]) {
+	const out: { word: string; first: number; last: number }[] = [];
 	let n: number | undefined;
-	for (const word of words(text)) {
+	for (const [i, word] of tokens.entries()) {
 		const unit = units.indexOf(word), ten = tens.indexOf(word);
 		if (n && word === "hundred" && n < 10) n *= 100;
 		else if (n && word === "thousand" && n < 1000) n *= 1000;
 		else if (n && unit > 0 && (n % 100 === 0 || (unit < 10 && n % 100 >= 20 && n % 10 === 0))) n += unit;
 		else if (n && ten >= 0 && n % 100 === 0) n += 20 + 10 * ten;
 		else {
-			if (n !== undefined) out.push(String(n));
 			n = unit >= 0 ? unit : ten >= 0 ? 20 + 10 * ten : undefined;
-			if (n === undefined) out.push(word);
+			out.push({ word: n === undefined ? word : String(n), first: i, last: i });
+			continue;
 		}
+		out[out.length - 1] = { word: String(n), first: out.at(-1)!.first, last: i };
 	}
-	if (n !== undefined) out.push(String(n));
 	return out;
 }
+const spoken = (text: string) => numbers(words(text)).map(t => t.word);
 
 // Center a bounded excerpt on the match: a dense screen can hold thousands of characters.
 function excerpt(text: string, queries: string[], width = 240) {
-	const tokens = [...text.matchAll(/[\p{L}\p{N}\p{M}]+/gu)].map(m => ({ index: m.index, end: m.index + m[0].length, word: spoken(m[0]).join("") }));
+	const raw = [...text.matchAll(/[\p{L}\p{N}\p{M}]+/gu)].map(m => ({ index: m.index, end: m.index + m[0].length, word: words(m[0]).join("") }));
+	const tokens = numbers(raw.map(t => t.word)).map(({ word, first, last }) => ({ word, index: raw[first].index, end: raw[last].end }));
 	let from: number | undefined, to = 0, best = 0;
 	for (const query of queries) {
 		const terms = [...new Set(spoken(query))];
@@ -540,7 +542,7 @@ function engines() {
 					let first: unknown;
 					for (python of candidates) {
 						try { await infer([], 30_000, signal); return; }
-						catch (err) { signal?.throwIfAborted(); first ??= err; }
+						catch (err) { throwIfAborted(signal); first ??= err; }
 					}
 					throw first;
 				},
@@ -628,7 +630,7 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 	}
 	const failures: string[] = [];
 	function failed(err: unknown) {
-		signal?.throwIfAborted();
+		throwIfAborted(signal);
 		failures.push(err instanceof VideoError ? err.message : "Local ASR failed");
 	}
 	// Check cold CUDA dependencies before writing up to 1 GiB of PCM. Keep CLI fallback.
@@ -649,7 +651,7 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 				...(end === undefined ? [] : ["-t", ffmpegTime(end - start)]), "-fs", "1073741824", wav], "Audio stream decode", signal, 120_000);
 			// MPEG-PS seeks can start mid-frame, and broadcast captures drop packets. A gap is silence.
 			await decode(["-xerror"]).catch(err => {
-				signal?.throwIfAborted();
+				throwIfAborted(signal);
 				if (!/failed$/.test(err.message)) throw err;
 				return decode([]);
 			});
@@ -662,7 +664,7 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 						...(s.words && { words: s.words.map(([t, word]): Word => [Number((start + t).toFixed(2)), word]) }),
 					})).filter(s => validSegment(s) && intelligible(s.text));
 				} catch (err) { failed(err); continue; }
-				signal?.throwIfAborted();
+				throwIfAborted(signal);
 				save(engine.path, segments);
 				return result(engine, segments, false);
 			}
@@ -709,7 +711,7 @@ async function vision(signal?: AbortSignal) {
 		renameSync(temp, path);
 		return path;
 	} catch {
-		signal?.throwIfAborted();
+		throwIfAborted(signal);
 		visionCompileFailed = true;
 	} finally { rmSync(temp, { force: true }); }
 }
@@ -759,7 +761,7 @@ async function extract(opts: Search & { meta?: VideoMeta }, count: number) {
 	if (!Number.isFinite(end) || end - start > 86400) throw new VideoError("Set an OCR search interval of at most 24 hours");
 	if (end <= start) return [];
 	const { timeline, keys } = end - start >= 24 && count >= 3 ? await packetScan(file, meta, { start, end }, signal).catch(() => {
-		signal?.throwIfAborted();
+		throwIfAborted(signal);
 		return { timeline: [], keys: [] }; // Uniform coverage without packet stats.
 	}) : { timeline: [], keys: [] };
 	const times = candidates(start, end, count, timeline.slice(0, Math.floor(end - start)).map(b => b.bytes), keys);
@@ -933,14 +935,14 @@ export async function searchVideoText(opts: Search & { maxCandidates?: number; m
 				const start = performance.now();
 				cards = await index(ocr, frames, signal);
 				ocrMs.set(path, Math.max(10, (performance.now() - start - (ocr.startMs ?? 0)) / Math.max(1, frames.length)));
-				signal?.throwIfAborted();
+				throwIfAborted(signal);
 				save(path, cards);
 			}
-		} catch (err) { signal?.throwIfAborted(); failure = err; continue; }
+		} catch (err) { throwIfAborted(signal); failure = err; continue; }
 		if (opts.maxCandidates !== undefined || found(cards)) return show(ocr.backend, cards, existing);
 		const meta = opts.meta ?? await probeVideo(resolve(opts.file), signal);
 		const more = await deepen(ocr, { ...opts, meta, end: Math.min(opts.end ?? Infinity, meta.duration ?? Infinity) }, cards, ocrMs.get(path) ?? 60)
-			.catch((): Card[] => { signal?.throwIfAborted(); return []; }); // Keep the first index, and don't stall again.
+			.catch((): Card[] => { throwIfAborted(signal); return []; }); // Keep the first index, and don't stall again.
 		if (more) {
 			cards = cards.concat(more).sort((a, b) => a.pts - b.pts);
 			save(deep, cards);

@@ -304,6 +304,7 @@ test("CUDA transcribes with venv libraries and falls back to whisper-cli on runt
 	const ok = await searchVideoSpeech({ file, query: "cuda" });
 	assert.equal(ok.backend, "faster-whisper");
 	assert.deepEqual([ok.hits[0].start, ok.hits[0].end, ok.hits[0].at, ok.hits[0].snippet], [0.2, 2, 1.5, "After twenty-five cuda signals"]);
+	assert.equal((await searchVideoSpeech({ file, query: "25" })).hits[0].at, 0.4);
 	for (const query of ["25", "twenty five", "signal"]) assert.equal((await searchVideoSpeech({ file, query })).hits.length, 1, query);
 	// Word times let a slice cut a cached segment instead of transcribing again.
 	const cut = await searchVideoSpeech({ file, query: "*", start: 0.5, end: 1.55 });
