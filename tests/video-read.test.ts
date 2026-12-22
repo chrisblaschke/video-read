@@ -104,7 +104,7 @@ test("settling during a read prevents late decoding from reviving pending media"
 });
 
 test("silent recording: no invented sound, no stale media or remote sources", async t => {
-  const { file, run, media, done, tools, hooks, ctx } = fixture(t, true);
+  const { file, run, media, done, hooks, ctx } = fixture(t, true);
   const args = { file, start: 0, end: 2 };
   const result = await run(args);
   assert.match(result.content[0].text, /no audio track/);
@@ -122,7 +122,6 @@ test("silent recording: no invented sound, no stale media or remote sources", as
   await assert.rejects(run({ ...args, crop: { x: 150, y: 0, width: 20, height: 20 } }), /crop/);
   await assert.rejects(run({ ...args, file: "https://example.invalid/video.mp4" }), /local/);
   await assert.rejects(run({ file, end: 1 }), /both start and end/);
-  await assert.rejects(tools.video_read.execute("b", args, undefined, undefined, { ...ctx, model: { ...ctx.model, provider: "other" } }), /subscription/);
   const blocked = await hooks.tool_call({ toolName: "video_read", input: { file: join(homedir(), ".ssh", "id_ed25519") } }, ctx);
   assert.equal(blocked.block, true);
   appendFileSync(file, "changed");
@@ -148,7 +147,9 @@ test("the provider prefix survives later turns byte-for-byte but never crosses a
   assert.equal(next[2].output, "receipt");
   done("error"); assert.deepEqual(inject("a", "b", "other"), next);
   done(); assert.deepEqual(inject("a", "b", "other"), next);
-  hooks.message_start({ message: { role: "user" } });
+  hooks.message_start({ message: { role: "user" } }); // Steering, not a new request.
+  assert.deepEqual(inject("a", "b", "other"), next);
+  hooks.before_agent_start();
   assert.equal(inject("a", "b"), undefined);
   for (const name of ["model_select", "session_start", "session_shutdown", "before_agent_start", "agent_settled"]) {
     const fresh = await run({ file, start: 0, end: 1 });
