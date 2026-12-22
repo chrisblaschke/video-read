@@ -20,9 +20,8 @@ export class NoAudioError extends VideoError {
 	name = "NoAudioError";
 }
 
-// FLAC's final Ogg granule is the decoded sample count. Walk the page lacing
-// tables rather than searching for an OggS byte sequence inside a packet.
-function sampleCount(ogg: Buffer) {
+// Walk the page lacing tables rather than searching for OggS inside a packet.
+function finalGranule(ogg: Buffer) {
 	for (let p = 0; p + 27 <= ogg.length;) {
 		if (ogg.toString("ascii", p, p + 4) !== "OggS") break;
 		const header = p;
@@ -32,6 +31,31 @@ function sampleCount(ogg: Buffer) {
 		if (p === ogg.length && (ogg[header + 5] & 4)) return Number(ogg.readBigInt64LE(header + 6));
 	}
 	throw new VideoError("Incomplete Ogg audio output");
+}
+
+// Only for over-budget calls. Reuse the already aligned, tag-free mono FLAC;
+// never seek or resample the source a second time. libopus is optional.
+export async function compressAudio(audio: { ogg: string; duration: number }, kbps: 48 | 96, signal: AbortSignal) {
+	signal.throwIfAborted();
+	const args = ["-nostdin", "-loglevel", "error", "-xerror", "-f", "ogg", "-i", "pipe:0",
+		"-c:a", "libopus", "-b:a", `${kbps}k`, "-vbr", "off", "-f", "ogg", "pipe:1"];
+	const data = await new Promise<Buffer | undefined>((resolve, reject) => {
+		const child = execFile(process.env.FFMPEG || "ffmpeg", args, { signal, timeout: 30_000, killSignal: "SIGKILL",
+			encoding: "buffer", maxBuffer: audio.ogg.length }, (err, data) => {
+			if (signal.aborted) return reject(signal.reason);
+			resolve(err ? undefined : data);
+		});
+		// An unavailable encoder can close the pipe before consuming all the FLAC.
+		child.stdin?.on("error", () => resolve(undefined)).end(audio.ogg, "base64");
+	});
+	if (!data) return;
+	// OpusHead is alone on page one. Its pre-skip and the EOS granule are
+	// both in 48 kHz units, even for a 16 kHz encoder input.
+	const head = 27 + data[26];
+	if (data.length < head + 19 || data.toString("ascii", head, head + 8) !== "OpusHead" ||
+		finalGranule(data) - data.readUInt16LE(head + 10) !== Math.round(audio.duration * 48000))
+		throw new VideoError("Cannot align compressed audio. Request a shorter interval.");
+	return data.toString("base64");
 }
 
 // Measure decoded frames *before* resampling: filter delay would otherwise move
@@ -84,7 +108,7 @@ export async function decodeAudio({ path, stream, offset, seconds }: Clip, signa
 	});
 	const runs = coverage(stats);
 	// With no frames FFmpeg writes only stream headers, without an EOS page.
-	const count = runs.length ? sampleCount(data) : 0;
+	const count = runs.length ? finalGranule(data) : 0; // FLAC granules count decoded samples.
 	if (!count) throw new NoAudioError(`No audio in this window on stream ${stream}`);
 	const first = runs[0][0];
 	const last = first + count;

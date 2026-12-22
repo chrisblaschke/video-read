@@ -444,7 +444,13 @@ test("a batch exceeding 6 MiB fails atomically even when either window alone fit
   assert.match(result.content[0].text, /budget left: 187 frames/);
 });
 
-test("oversize Ogg audio suggests trimming seconds, stages nothing and leaves budget for retry", async t => {
+test("without libopus, oversize audio stages nothing and leaves budget for retry", async t => {
+  const proto = ChildProcess.prototype as any;
+  const spawn = proto.spawn;
+  t.mock.method(proto, "spawn", function(this: ChildProcess, options: any) {
+    options.args = options.args.map((arg: string) => arg === "libopus" ? "missing-encoder" : arg);
+    return spawn.call(this, options);
+  });
   const { ctx, run, media } = fixture(t);
   const file = join(ctx.cwd, "loud.mkv");
   execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=s=16x16:r=1:d=160", "-f", "lavfi", "-i",
@@ -454,6 +460,31 @@ test("oversize Ogg audio suggests trimming seconds, stages nothing and leaves bu
   const retry = await run({ file, start: 0, end: 1 });
   assert.match(retry.content[0].text, /"duration":160/);
   assert.match(retry.content[0].text, /budget left: 191 frames, 24 sheets, 23\.9\d MiB/);
+});
+
+test("only overflow uses Opus, sized across all 240 s and 36 frames or one 300 s clip", async t => {
+  const { ctx, run, media, done } = fixture(t);
+  const file = join(ctx.cwd, "mixed.mkv");
+  execFileSync("ffmpeg", ["-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", "256x256", "-framerate", "1/5", "-i", "pipe:0",
+    "-f", "lavfi", "-i", "anoisesrc=r=16000:d=300:seed=17", "-vf", "loop=59:1:0", "-c:v", "ffv1", "-c:a", "pcm_s16le", file],
+    { input: randomBytes(256 * 256 * 3) });
+  const read = (end: number) => run({ file, mode: "audio", start: 0, end });
+  assert.doesNotMatch((await read(120)).content[0].text, /compressed/);
+  const audio = () => media().filter((p: any) => p.type === "input_audio").map((p: any) => Buffer.from(p.audio_url.split(",")[1], "base64"));
+  assert.ok(audio()[0].includes("fLaC"));
+  done();
+  const single = await read(300);
+  assert.match(single.content[0].text, /"present":\[\[0,300\]\].*"missing":\[\]/);
+  assert.match(single.content[0].text, /Audio compressed .*Opus 96 kb\/s/);
+  assert.ok(audio()[0].includes("OpusHead"));
+  assert.ok(JSON.stringify(media()).length < 6 * 1024 * 1024);
+  done();
+  const windows = Array.from({ length: 4 }, (_, i) => ({ start: i * 60, end: (i+1) * 60 }));
+  const mixed = await run({ file, windows, fps: 0.15, maxEdge: 240 });
+  assert.deepEqual(mixed.details.astraMedia, { frames: 36, audio: 4 });
+  assert.match(mixed.content[0].text, /Audio compressed .*Opus 48 kb\/s.*A,B,C,D/);
+  assert.ok(audio().every((ogg: Buffer) => ogg.includes("OpusHead")));
+  assert.ok(JSON.stringify(media()).length < 6 * 1024 * 1024);
 });
 
 test("long intervals default to packet analysis and share a single frame allowance when batched", async t => {

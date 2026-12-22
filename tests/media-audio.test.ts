@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { decodeAudio, NoAudioError } from "../src/media-audio.ts";
+import { compressAudio, decodeAudio, NoAudioError } from "../src/media-audio.ts";
 
 function ffmpeg(args: string[], input?: Buffer) {
   return execFileSync("ffmpeg", ["-nostdin", "-v", "error", ...args], { input, timeout: 10000 });
@@ -79,6 +79,28 @@ test("an internal PTS hole pads PCM without claiming it; real silent samples sta
   assert.deepEqual(trailing.spans, [[0.25, 0.5]]);
   assert.equal(trailing.duration, 0.25);
   assert.deepEqual(pcm(trailing), Buffer.alloc(8000));
+});
+
+test("Opus pre-skip and tail trimming preserve a delayed track, internal gap and fractional end", async t => {
+  const path = fixture(t, "delayed.mkv", "-f", "lavfi", "-i", "color=s=16x16:r=5:d=2", "-f", "lavfi", "-i",
+    "aevalsrc=if(eq(mod(n\\,8000)\\,1600)\\,0.9\\,0.04*random(0)):s=16000:d=1", "-af",
+    "asetnsamples=n=1600:p=0,asetpts='PTS+(0.25+gte(N,8000)*0.5)/TB'", "-c:v", "ffv1", "-c:a", "pcm_s16le");
+  const clip = await read(path, 0.125, 1.5000625);
+  assert.equal(clip.delay, 0.125);
+  assert.deepEqual(clip.spans, [[0.25, 0.75], [1.25, 1.6250625]]);
+  for (const kbps of [48, 96] as const) {
+    const ogg = await compressAudio(clip, kbps, new AbortController().signal);
+    assert.ok(ogg);
+    const decoded = pcm({ ogg }); // Default Opus decoder output is at 48 kHz.
+    assert.equal(decoded.length, clip.duration * 48000 * 2);
+    for (const time of [0.35, 1.35]) {
+      const sample = Math.round((time - clip.spans[0][0]) * 48000);
+      const values = Array.from({ length: 801 }, (_, i) => decoded.readInt16LE((sample + i - 400) * 2));
+      const peak = Math.max(...values);
+      assert.ok(peak > 10000);
+      assert.ok(Math.abs(values.indexOf(peak) - 400) <= 3); // one input sample
+    }
+  }
 });
 
 test("a seek an hour in keeps two holes on the source clock before 48 kHz resampling", async t => {

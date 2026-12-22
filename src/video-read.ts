@@ -1,7 +1,7 @@
 // Trusted local recordings only. Keep encoded media separate from the text receipt.
 import { VideoError } from "./errors.ts";
 export { VideoError };
-import { decodeAudio, NoAudioError } from "./media-audio.ts";
+import { compressAudio, decodeAudio, NoAudioError } from "./media-audio.ts";
 import { analyzeAudioEvents, analyzePacketStats } from "./video-events.ts";
 import { probeVideo, readFrames, validateCrop, videoWorkers, type FrameOptions, type VideoMeta } from "./video-frames.ts";
 import { searchVideoSpeech, searchVideoText } from "./video-search.ts";
@@ -237,14 +237,18 @@ export function videoReader() {
 		let bytes = 0;
 		function charge(size: number) {
 			bytes += size;
-			if (bytes > allowance) throw new VideoError("Video byte budget exceeded (6 MiB/call). Trim audio seconds first, or reduce frame count or maxEdge.");
+			if (bytes > allowance) {
+				const limit = allowance === maxBytes ? "6 MiB/call" : `${(allowance/MiB).toFixed(2)} MiB left this request`;
+				throw new VideoError(`Video byte budget exceeded (${limit}). Trim audio seconds or reduce frame count or maxEdge.`);
+			}
 		}
+		const receiptBytes = (message: string) => Buffer.byteLength(JSON.stringify(prefix + message));
 		function finish(message: string, blocks?: VideoBlock[]): Result {
 			signal?.throwIfAborted();
 			const receipt = prefix + message;
 			const media = blocks?.some(b => b.audio || b.frames.length || b.sheet);
 			if (media && blocks) {
-				charge(Buffer.byteLength(JSON.stringify(receipt)));
+				charge(receiptBytes(message));
 				const frames = blocks.reduce((n,b) => n + b.frames.length, 0);
 				const sheets = blocks.filter(b => b.sheet).length;
 				if (frames > framesLeft || frames > batchFrames || sheets > sheetsLeft) throw new VideoError("Video budget reached for this request.");
@@ -289,7 +293,7 @@ export function videoReader() {
 						.catch(e => { if (!(e instanceof NoAudioError)) throw e; return undefined; }) : undefined,
 				]);
 				if (frames.length > p.count) throw new VideoError("Too many decoded frames. Request a smaller interval.");
-				charge(frames.reduce((n,f) => n + f.jpeg.length, audio?.ogg.length ?? 0));
+				charge(frames.reduce((n,f) => n + f.jpeg.length, 0));
 				const spans = audio?.spans ?? [];
 				if (spans.length > 64) throw new VideoError("Many audio gaps. Inspect a shorter interval.");
 				const summary = JSON.stringify({
@@ -301,7 +305,26 @@ export function videoReader() {
 				return { block: { frames, audio, label: p.label }, message: (p.label ? p.label + " " : "") + summary +
 					(!frames.length && !audio ? " No samples in this window. Try a wider interval." : "") };
 			}));
-			return finish(results.map(r => r.message).join("\n"), results.map(r => r.block));
+			const blocks = results.map(r => r.block);
+			let message = results.map(r => r.message).join("\n");
+			// Decide once, in input order, after every JPEG, receipt and FLAC is sized.
+			// At 96 kb/s CBR, allow 16,000 base64 bytes/s plus Ogg pages and headers.
+			const audioBytes = () => blocks.reduce((n,b) => n + (b.audio?.ogg.length ?? 0), 0);
+			const available = allowance - bytes - receiptBytes(message);
+			if (audioBytes() > available && available > 0) {
+				const duration = blocks.reduce((n,b) => n + (b.audio?.duration ?? 0), 0);
+				const kbps = available >= duration * 16200 + blocks.length * 1024 ? 96 : 48;
+				const changed = await Promise.all(blocks.map(async ({ audio }, i) => {
+					if (!audio || audio.ogg.length <= audio.duration * kbps * 1000 / 6) return;
+					const ogg = await compressAudio(audio, kbps, stop);
+					if (!ogg || ogg.length >= audio.ogg.length) return;
+					audio.ogg = ogg;
+					return plans[i].id;
+				}));
+				if (changed.some(Boolean)) message += `\nAudio compressed (lossy Opus ${kbps} kb/s)${args.windows ? ": " + changed.filter(Boolean).join(",") : ""}.`;
+			}
+			charge(audioBytes());
+			return finish(message, blocks);
 		} finally {
 			fail.abort(); // Stop sibling decoders on the first failure.
 		}
