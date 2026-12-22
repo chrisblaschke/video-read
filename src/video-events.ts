@@ -164,7 +164,8 @@ export async function analyzeAudioEvents(path: string, meta: VideoMeta,
 		const base = start + elapsed;
 		const from = base === start ? 0 : 500, offset = base - from / 1000;
 		const duration = Math.min(end - offset, 120.5 + from / 1000);
-		const { stdout } = await runVideoTool("ffmpeg", ["-nostdin", "-xerror", "-filter_threads", "1", ...videoInput,
+		// Seeks in containers without an index can start mid-frame, which isn't an error.
+		const { stdout } = await runVideoTool("ffmpeg", ["-nostdin", ...(meta.preroll ? [] : ["-xerror"]), "-filter_threads", "1", ...videoInput,
 			"-ss", ffmpegTime(offset), "-t", ffmpegTime(duration), "-i", path, "-map", `0:a:${stream}`,
 			"-af", `atrim=start=0:end=${duration.toFixed(6)},aresample=${hz}:async=1:first_pts=0`,
 			"-ac", "1", "-ar", String(hz), "-threads", "1", "-f", "s16le", "pipe:1"], signal,

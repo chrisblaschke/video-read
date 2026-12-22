@@ -492,11 +492,17 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 		try {
 			// Align to the same file-relative clock as video, including delayed
 			// audio tracks and discontinuities. Do not copy tags or chapters.
-			await run(process.env.FFMPEG || "ffmpeg", ["-nostdin", "-v", "error", "-xerror", "-filter_threads", "1", "-threads", "1", "-protocol_whitelist", "file", "-format_whitelist",
-				"mov,matroska,avi,wav,mp3,ogg,flac,aac,aiff,caf,asf,mpeg,mpegts", "-ss", ffmpegTime(start), "-i", resolve(opts.file),
+			const decode = (strict: string[]) => run(process.env.FFMPEG || "ffmpeg", ["-nostdin", "-y", "-v", "error", ...strict, "-filter_threads", "1", "-threads", "1", "-protocol_whitelist", "file", "-format_whitelist",
+				"mov,matroska,avi,wav,mp3,ogg,flac,aac,aiff,caf,asf,mpeg,mpegts,flv", "-ss", ffmpegTime(start), "-i", resolve(opts.file),
 				"-map", `0:a:${stream}`, "-vn", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1",
 				"-af", "aresample=16000:async=1:first_pts=0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
 				...(end === undefined ? [] : ["-t", ffmpegTime(end - start)]), "-fs", "1073741824", wav], "Audio stream decode", signal, 120_000);
+			// MPEG-PS seeks can start mid-frame, and broadcast captures drop packets. A gap is silence.
+			await decode(["-xerror"]).catch(err => {
+				signal?.throwIfAborted();
+				if (!/failed$/.test(err.message)) throw err;
+				return decode([]);
+			});
 			if (statSync(wav).size >= 1073741824) throw new VideoError("Audio too long. Search a shorter interval.");
 			for (const engine of indexes) {
 				let segments: Segment[];

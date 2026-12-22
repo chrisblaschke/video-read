@@ -12,7 +12,7 @@ const rate = 16000;
 // Matroska/WebM clocks can round frames to whole milliseconds. Use the same
 // tolerance for coverage and FFmpeg so that rounding doesn't insert holes.
 const jitter = 0.001;
-const formats = "wav,mp3,mov,matroska,webm,ogg,flac,aac,aiff,caf,asf,avi,mpeg,mpegts,amr,ac3";
+const formats = "wav,mp3,mov,matroska,webm,ogg,flac,aac,aiff,caf,asf,avi,mpeg,mpegts,flv,amr,ac3";
 type Clip = { path: string; stream: number; offset: number; seconds: number };
 type Span = [number, number];
 

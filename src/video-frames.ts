@@ -9,6 +9,11 @@ export interface VideoMeta {
 	duration: number | null; fps: number | null; width: number; height: number;
 	audioStreams: number; streamIndex: number; rotation: number; normalizePixels: boolean;
 	origin: number; timeBase: string;
+	matrix?: "bt709" | "bt2020nc"; // Assumed for untagged YUV, which FFmpeg would read as BT.601.
+	hdr?: "hlg" | "pq";
+	interlaced: boolean;
+	constantRate: boolean;
+	preroll: number; // Seconds to seek ahead of a target. Nonzero without a keyframe index; grows with the GOP.
 }
 
 export interface FrameOptions {
@@ -20,11 +25,12 @@ export const videoWorkers = Math.min(10, Math.max(6, cpus().length - 2));
 export const jpegEncoder = ["-c:v", "mjpeg", "-pix_fmt", "yuvj444p", "-q:v", "6"];
 const maxPixels = 8192 * 4320;
 export const videoInput = [
-	"-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,avi",
+	"-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,avi,mpegts,mpeg,flv,asf,ogg,gif",
 	"-max_alloc", "268435456", "-max_pixels", String(maxPixels), "-max_streams", "64",
 	"-probesize", "8388608", "-analyzeduration", "5000000", "-threads", "2",
 ];
 
+const decodeFailure = "Cannot decode video frames (requires FFmpeg 6+)";
 export const cancelled = () => new DOMException("Video read cancelled", "AbortError");
 
 export function runVideoTool(tool: "ffprobe" | "ffmpeg", args: string[], signal?: AbortSignal,
@@ -45,7 +51,7 @@ export function runVideoTool(tool: "ffprobe" | "ffmpeg", args: string[], signal?
 				return reject(new VideoError(probe ? "Video metadata too large" : "Video frames too large; reduce the interval, fps or maxEdge"));
 			}
 			if (err.killed) return reject(new VideoError("Video read timed out; try a shorter interval"));
-			reject(new VideoError(options.failure ?? (probe ? "Cannot probe video; expected MP4/MOV, Matroska/WebM or AVI" : "Cannot decode video frames (requires FFmpeg 6+)")));
+			reject(new VideoError(options.failure ?? (probe ? "Cannot probe video; expected MP4/MOV, Matroska/WebM, AVI, MPEG-TS/PS, FLV, WMV/ASF, Ogg or GIF" : decodeFailure)));
 		});
 		if (options.enough) child.stdout?.on("data", chunk => {
 			if (stopped || !options.enough!(chunk.toString())) return;
@@ -59,8 +65,8 @@ export function runVideoTool(tool: "ffprobe" | "ffmpeg", args: string[], signal?
 
 interface Stream {
 	index: number; codec_type: string; width: number; height: number;
-	avg_frame_rate: string; sample_aspect_ratio?: string; time_base: string;
-	start_pts?: number; start_time?: string;
+	avg_frame_rate: string; r_frame_rate: string; field_order?: string; sample_aspect_ratio?: string; time_base: string;
+	start_pts?: number; start_time?: string; color_space?: string; color_transfer?: string;
 	disposition?: { attached_pic?: number; timed_thumbnails?: number; still_image?: number };
 	side_data_list?: { rotation?: number }[];
 }
@@ -72,7 +78,7 @@ function ratio(value: string) {
 
 export async function probeVideo(path: string, signal?: AbortSignal): Promise<VideoMeta> {
 	const { stdout } = await runVideoTool("ffprobe", [...videoInput, "-show_entries", [
-		"format=format_name,start_time,duration", "stream=index,codec_type,width,height,sample_aspect_ratio,avg_frame_rate,time_base,start_time,start_pts",
+		"format=format_name,start_time,duration", "stream=index,codec_type,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,field_order,time_base,start_time,start_pts,color_space,color_transfer",
 		"stream_disposition=attached_pic,timed_thumbnails,still_image", "stream_side_data=rotation",
 	].join(":"), "-of", "json", "-i", path], signal);
 	let info: { streams: Stream[]; format: { format_name: string; start_time?: string; duration?: string } };
@@ -93,6 +99,8 @@ export async function probeVideo(path: string, signal?: AbortSignal): Promise<Vi
 	const displayWidth = sar > 0 ? Math.round(width * sar) : width;
 	if (displayWidth < 1 || displayWidth > 16384 || displayWidth * height > maxPixels) throw new VideoError("Unsupported video aspect ratio");
 	const fps = ratio(video.avg_frame_rate);
+	const hdr = ({ "arib-std-b67": "hlg", smpte2084: "pq" } as const)[video.color_transfer ?? ""];
+	const tagged = video.color_space && video.color_space !== "unknown";
 	// ffprobe prints format times to microseconds. Recover the exact tick when
 	// this stream starts at the container origin, but retain a real video delay.
 	const origin = format.start_time === video.start_time && video.start_pts !== undefined
@@ -104,7 +112,11 @@ export async function probeVideo(path: string, signal?: AbortSignal): Promise<Vi
 		width: swap ? height : displayWidth, height: swap ? displayWidth : height, normalizePixels: displayWidth !== width,
 		fps: Number.isFinite(fps) && fps > 0 ? fps : null,
 		audioStreams: streams.filter(s => s.codec_type === "audio").length,
-		streamIndex: video.index, rotation, origin, timeBase,
+		streamIndex: video.index, rotation, origin, timeBase, hdr,
+		matrix: tagged ? undefined : hdr ? "bt2020nc" : width >= 1280 || height > 576 ? "bt709" : undefined,
+		interlaced: /^(tt|bb|tb|bt)$/.test(video.field_order ?? ""),
+		constantRate: Math.abs(ratio(video.r_frame_rate) / fps - 1) < 0.01,
+		preroll: /^mpeg(ts)?$/.test(format.format_name) ? 2.5 : 0,
 	};
 }
 
@@ -152,12 +164,17 @@ export async function readFrames(path: string, meta: VideoMeta, opts: FrameOptio
 	validateCrop(opts.crop, meta);
 	const span = end - start;
 	const targets = Array.from({ length: Math.ceil(span * fps - 1e-8) || 1 }, (_, i) => start + i / fps);
-	if (span <= 60) {
-		if (span <= 12 || fps >= 1) return (await decodeWindow(path, meta, targets, end, opts, signal, targets.length === 1)).map(jpeg);
-		// Sparse seeks are strict. Preserve dense half-tick crossings before
-		// splitting into runs, keeping only the original start and end strict.
-		const clock = videoClock(meta), first = clock.boundary(start);
-		for (let i = 1; i < targets.length; i++) targets[i] = clock.seconds(Math.max(first, clock.boundary(targets[i], 0.5)));
+	// Sources round frame times to ticks: frame 2 of 24 fps is 83 ms on a 1 ms clock, not 83.333.
+	// Allow interior targets half a tick, keeping the original start and end strict. When targets
+	// are about a tick apart (25 fps on 1/25) that would match one frame to two of them.
+	const clock = videoClock(meta), first = clock.boundary(start);
+	const rounding = Math.min(0.5, Math.max(0, clock.ticks / fps - 1));
+	if (span <= 60) for (let i = 1; i < targets.length; i++) targets[i] = clock.seconds(Math.max(first, clock.boundary(targets[i], rounding)));
+	if (span <= 12 || (span <= 60 && fps >= 1)) {
+		// At the source's own rate take every frame. A target grid that starts between
+		// frames, or a rounded clock, can cross one frame twice and miss another.
+		const every = meta.constantRate && meta.fps && fps >= meta.fps * (1 - 1e-4) ? clock.ticks / fps : undefined;
+		return (await decodeWindow(path, meta, targets, end, opts, signal, targets.length === 1, undefined, every)).map(jpeg);
 	}
 	return readSparseJpegs(path, meta, targets, end, { ...opts, maxBytes: 6 * 1024 * 1024 }, signal);
 }
@@ -194,14 +211,22 @@ async function readTargets(path: string, meta: VideoMeta, targets: number[], end
 		else runs.push([t]);
 	}
 	const parallel = runs.length === targets.length || workers > videoWorkers ? workers : Math.min(workers, 6);
+	let failure: unknown;
 	const results = await videoPool(runs.length, parallel, signal, async (i, stop) => {
 		const run = runs[i], until = Math.min(runs[i+1]?.[0] ?? end, run.at(-1)! + horizon);
-		const frames = await decodeWindow(path, meta, run, until, opts, stop, true, rgb);
+		const frames = await decodeWindow(path, meta, run, until, opts, stop, true, rgb).catch(error => {
+			// Leave out a damaged stretch. Callers report the times they did get.
+			if (stop.aborted || error.message !== decodeFailure) throw error;
+			failure = error;
+			return [];
+		});
 		for (const frame of frames) maxBytes -= 4 * Math.ceil(frame.data.length / 3);
 		if (maxBytes < 0) throw new VideoError("Video frames too large. Reduce fps or maxEdge.");
 		return frames;
 	});
-	return results.flat();
+	const pictures = results.flat();
+	if (failure && !pictures.length) throw failure;
+	return pictures;
 }
 
 export function videoClock(meta: VideoMeta) {
@@ -217,7 +242,21 @@ export function videoClock(meta: VideoMeta) {
 		if (!Number.isSafeInteger(result)) throw new VideoError("Video interval outside timestamp range");
 		return result;
 	}
-	return { boundary, seconds: (pts: number) => (pts - originTicks) * num / den };
+	return { boundary, ticks: den / num, seconds: (pts: number) => (pts - originTicks) * num / den };
+}
+
+// Tone-map in 16-bit RGB after scaling, with filters every FFmpeg build has. Decode to
+// linear light (1/5 = 203 nits, SDR white), convert BT.2020 to BT.709, then keep shadows
+// and midtones and roll highlights off to 1000 nits.
+function toneMap(hdr: "hlg" | "pq") {
+	const all = (e: string) => `lutrgb=${["r", "g", "b"].map(c => `${c}='${e}'`).join(":")}`;
+	const nits = hdr === "pq"
+		? "10000*pow(max(pow(val/65535,1/78.84375)-0.8359375,0)/(18.8515625-18.6875*pow(val/65535,1/78.84375)),1/0.1593017578125)"
+		: "1000*pow(if(lte(val/65535,0.5),pow(val/65535,2)/3,(exp((val/65535-0.55991073)/0.17883277)+0.28466892)/12),1.2)";
+	return ["format=gbrp16le", all(`65535*min(1,${nits}/1015)`),
+		"colorchannelmixer=1.6605:-0.5876:-0.0728:0:-0.1246:1.1329:-0.0083:0:-0.0182:-0.1006:1.1187",
+		all("st(0,val/13107);st(1,(ld(0)-0.25)/0.75);65535*pow(if(lt(ld(0),0.25),ld(0),0.25+0.75*ld(1)*(1+ld(1)/40.11)/(1+ld(1))),1/2.2)"),
+		"scale=out_color_matrix=bt601"];
 }
 
 // Print times that can be reused as a start. Rounding up would skip the frame.
@@ -243,7 +282,7 @@ export async function heldSince(path: string, meta: VideoMeta, start: number, si
 }
 
 async function decodeWindow(path: string, meta: VideoMeta, targets: number[], end: number,
-	{ maxEdge, crop }: Display, signal: AbortSignal | undefined, exact: boolean, rgb?: Size): Promise<Picture[]> {
+	{ maxEdge, crop }: Display, signal: AbortSignal | undefined, exact: boolean, rgb?: Size, every?: number): Promise<Picture[]> {
 	const start = targets[0];
 	const { x, y, width, height } = crop ?? { x: 0, y: 0, width: meta.width, height: meta.height };
 	const { boundary, seconds } = videoClock(meta);
@@ -252,49 +291,78 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 	// several. Select it just once. Never synthesize or retime frames with fps.
 	const crossings: string[] = [];
 	for (const t of targets) {
-		// 24 fps on a 1 ms clock puts frame 2 at 83 ms, not 83.333 ms.
-		// Allow half a tick at interior targets, never outside [start, end).
-		const target = Math.max(first, boundary(t, exact ? 0 : 0.5));
+		const target = boundary(t);
 		if (target >= stop) break;
 		crossings.push(`gte(pts,${target})*if(isnan(prev_selected_pts),1,lt(prev_selected_pts,${target}))`);
 	}
 	if (!crossings.length) return [];
+	const pick = every === undefined ? crossings.join("+")
+		: `gte(pts,${first})*(isnan(prev_selected_pts)+gte(pts-prev_selected_pts,${every / 2}))`;
 	const scale = Math.min(1, maxEdge / Math.max(width, height));
 	const scaled = (n: number) => Math.max(1, Math.round(n * scale));
-	const filters = [
-		`select='lt(pts,${stop})*(${crossings.join("+")})'`,
+	const filtersFor = (witness: boolean) => [
+		// JPEG and our RGB conversion are BT.601/full range by default; tag what FFmpeg would misread.
+		...(meta.matrix ? [`setparams=colorspace=${meta.matrix}`] : []),
+		// Needs neighbouring frames, so it runs before select. It doubles the clock.
+		...(meta.interlaced ? ["bwdif=mode=send_frame:deint=interlaced", "settb=intb*2"] : []),
+		`select='lt(pts,${stop})*(${witness ? "isnan(prev_selected_pts)+" : ""}${pick})'`,
 		// FFmpeg autorotates before user filters. Normalize anamorphic sources
 		// to the same square-pixel coordinates as the model's display crop.
-		...(meta.normalizePixels ? [`scale=${meta.width}:${meta.height}`, "setsar=1"] : []),
-		`crop=${width}:${height}:${x}:${y}:exact=1`, `scale=${rgb?.width ?? scaled(width)}:${rgb?.height ?? scaled(height)}`, "setsar=1",
+		// A stream may also change size midway.
+		`scale=${meta.width}:${meta.height}`, "setsar=1",
+		`crop=${width}:${height}:${x}:${y}:exact=1`,
+		`scale=${rgb?.width ?? scaled(width)}:${rgb?.height ?? scaled(height)}` + (meta.hdr ? "" : ":out_color_matrix=bt601"),
+		...(meta.hdr ? toneMap(meta.hdr) : []), "setsar=1",
 	];
 	// Input-side seek and duration bound the decode even when select emits
 	// nothing. Keep preroll and a reorder margin outside the strict PTS gate.
-	const seek = Math.max(0, start - (exact ? 0.25 : 2));
-	const { stdout, stderr } = await runVideoTool("ffmpeg", [
-		"-nostdin", "-xerror", "-copyts", "-filter_threads", exact ? "1" : "2", ...videoInput,
-		...(seek ? ["-ss", ffmpegTime(seek)] : []), "-t", ffmpegTime(end - seek + 1), "-i", path,
-		"-map", `0:${meta.streamIndex}`, "-vf", filters.join(","), "-frames:v", String(crossings.length),
-		"-fps_mode", "passthrough", "-enc_time_base", meta.timeBase, "-threads", "1",
-		...(rgb ? ["-c:v", "rawvideo", "-pix_fmt", "rgb24"] : jpegEncoder),
-		// With logs disabled, fd 2 is a packet index. Use sizes, not JPEG marker scans.
-		"-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "{pts} {tb} {size}", "-f", rgb ? "rawvideo" : "image2pipe", "pipe:1",
-	], signal);
-	const frames = [];
-	let offset = 0, last = first - 1;
-	for (const line of stderr.toString().split("\n")) {
-		if (!line) continue;
-		const [stamp, base, bytes] = line.split(" ");
-		const pts = Number(stamp), size = Number(bytes);
-		if (base !== meta.timeBase || !Number.isSafeInteger(pts) || pts <= last || pts >= stop ||
-			!Number.isSafeInteger(size) || size < (rgb ? 3 : 4) || offset + size > stdout.length) throw new VideoError("Invalid video packet index");
-		if (rgb ? size !== rgb.width * rgb.height * 3 : stdout.readUInt16BE(offset) !== 0xffd8 || stdout.readUInt16BE(offset + size - 2) !== 0xffd9) {
-			throw new VideoError("Invalid video frame");
-		}
-		frames.push({ timestamp: seconds(pts), data: stdout.subarray(offset, offset + size) });
-		last = pts;
-		offset += size;
+	for (let preroll = Math.max(exact ? 0.25 : 2, meta.preroll);; preroll *= 4) {
+		const seek = Math.max(0, start - preroll);
+		// Without an index a seek can land inside a GOP, and the decoder then drops
+		// everything up to the next keyframe. Also select the first decoded frame: only
+		// one at or before the target proves that nothing is missing.
+		const witness = meta.preroll > 0 && seek > 0;
+		const frames = await decodeRun(witness ? -Infinity : first - 1, seek, filtersFor(witness), crossings.length + (witness ? 1 : 0));
+		if (!witness) return frames;
+		if (!frames.length || frames[0].pts > first) continue;
+		meta.preroll = Math.max(meta.preroll, preroll);
+		return frames[0].pts < first ? frames.slice(1) : frames.slice(0, crossings.length);
 	}
-	if (offset !== stdout.length) throw new VideoError("Incomplete video packet index");
-	return frames;
+
+	async function decodeRun(last: number, seek: number, filters: string[], count: number) {
+		const decode = (extra: string[]) => runVideoTool("ffmpeg", [
+			"-nostdin", "-xerror", ...extra, "-copyts", "-reinit_filter", "0", "-filter_threads", exact ? "1" : "2", ...videoInput,
+			// One dense window decodes alone; sparse runs already share the CPU. 8K frames are 100 MB each.
+			...(exact || meta.width * meta.height > 9e6 ? [] : ["-threads", "8"]),
+			...(seek ? ["-ss", ffmpegTime(seek)] : []), "-t", ffmpegTime(end - seek + 1), "-i", path,
+			"-map", `0:${meta.streamIndex}`, "-vf", filters.join(","), "-frames:v", String(count),
+			"-fps_mode", "passthrough", "-enc_time_base", meta.timeBase, "-threads", "1",
+			...(rgb ? ["-c:v", "rawvideo", "-pix_fmt", "rgb24"] : jpegEncoder),
+			// With logs disabled, fd 2 is a packet index. Use sizes, not JPEG marker scans.
+			"-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "{pts} {tb} {size}", "-f", rgb ? "rawvideo" : "image2pipe", "pipe:1",
+		], signal);
+		// A cut-off recording ends in a partial packet. Drop it and retry, still failing on
+		// decoder errors: concealed damage and encrypted video look like real pictures.
+		const { stdout, stderr } = await decode([]).catch(error => {
+			if (signal?.aborted || error.message !== decodeFailure) throw error;
+			return decode(["-fflags", "+discardcorrupt"]);
+		});
+		const frames: (Picture & { pts: number })[] = [];
+		let offset = 0;
+		for (const line of stderr.toString().split("\n")) {
+			if (!line) continue;
+			const [stamp, base, bytes] = line.split(" ");
+			const pts = Number(stamp), size = Number(bytes);
+			if (base !== meta.timeBase || !Number.isSafeInteger(pts) || pts <= last || pts >= stop ||
+				!Number.isSafeInteger(size) || size < (rgb ? 3 : 4) || offset + size > stdout.length) throw new VideoError("Invalid video packet index");
+			if (rgb ? size !== rgb.width * rgb.height * 3 : stdout.readUInt16BE(offset) !== 0xffd8 || stdout.readUInt16BE(offset + size - 2) !== 0xffd9) {
+				throw new VideoError("Invalid video frame");
+			}
+			frames.push({ pts, timestamp: seconds(pts), data: stdout.subarray(offset, offset + size) });
+			last = pts;
+			offset += size;
+		}
+		if (offset !== stdout.length) throw new VideoError("Incomplete video packet index");
+		return frames;
+	}
 }
