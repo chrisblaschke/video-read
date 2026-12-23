@@ -118,7 +118,7 @@ function executable(name: string) {
 }
 
 function run(bin: string, args: string[], task: string, signal?: AbortSignal, timeout = 30_000,
-	{ input, threads = 1, diagnostics = false, env }: { input?: string | Buffer; threads?: number; diagnostics?: boolean; env?: NodeJS.ProcessEnv } = {}) {
+	{ input, threads = 1, diagnostics = false, env }: { input?: string | Buffer | (() => Promise<string>); threads?: number; diagnostics?: boolean; env?: NodeJS.ProcessEnv } = {}) {
 	throwIfAborted(signal);
 	return new Promise<string>((ok, fail) => {
 		const proc = execFile(bin, args, { signal, timeout, killSignal: "SIGKILL", maxBuffer: 48 * 1024 ** 2,
@@ -142,7 +142,10 @@ function run(bin: string, args: string[], task: string, signal?: AbortSignal, ti
 			}
 			ok(diagnostics ? stdout + "\n" + stderr : stdout);
 		});
-		proc.stdin?.on("error", () => {}).end(input);
+		proc.stdin?.on("error", () => {});
+		if (typeof input !== "function") proc.stdin?.end(input);
+		// A child that asks for its input, by printing a line, can load a model meanwhile.
+		else proc.stdout?.once("data", () => input().then(text => proc.stdin?.end(text), err => { proc.kill("SIGKILL"); fail(err); }));
 	});
 }
 
@@ -349,34 +352,112 @@ export function speechDigest(segments: Segment[], start: number) {
 // Load the PCM here: PyAV releases have broken faster-whisper's own decoder.
 // Without timestamp tokens the model decodes faster and drops fewer utterances;
 // word alignment supplies the times. Low GPU memory and CPU are fallbacks.
+// The model loads while FFmpeg writes the audio and while speech is located in it:
+// "ready" asks for the audio once the imports have worked, and its path arrives on stdin.
 const cpuSeconds = 900;
 const fasterWhisper = `
-import ctypes, json, sys, wave
+import ctypes, json, os, sys, wave
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from ctranslate2 import get_cuda_device_count
-from faster_whisper import WhisperModel, BatchedInferencePipeline
+from faster_whisper import WhisperModel, BatchedInferencePipeline, vad
 reason = None
 try:
     ctypes.CDLL('libcudnn.so.9')
     if not get_cuda_device_count(): reason = 'no CUDA device'
 except OSError: reason = 'cuDNN 9 not found'
-if len(sys.argv) == 1: sys.exit()
-with wave.open(sys.argv[1]) as f:
+pool = ThreadPoolExecutor(8)
+def load(device, kind):
+    return WhisperModel(sys.argv[1], device=device, compute_type=kind, cpu_threads=8, local_files_only=True)
+tries = [('cuda', 'float16', 16), ('cuda', 'int8_float16', 2), ('cpu', 'int8', 1)][2 if reason else 0:]
+early = pool.submit(load, *tries[0][:2])
+print('ready', flush=True)
+path = sys.stdin.readline().rstrip('\\n')
+if not path: os._exit(1)
+with wave.open(path) as f:
     audio = np.frombuffer(f.readframes(f.getnframes()), np.int16).astype(np.float32) / 32768
-for device, kind, batch in [('cuda', 'float16', 16), ('cuda', 'int8_float16', 2), ('cpu', 'int8', 1)]:
-    if device == 'cuda' and reason: continue
-    if device == 'cpu' and len(audio) > ${cpuSeconds} * 16000: sys.exit('CPU limit: ' + reason)
+
+# Silero reads 32 ms at a time in order. Long audio is split between threads, each
+# starting 64 s early to settle. Keep the speech probabilities for the word times below.
+silero, step, probs = vad.get_vad_model(), 512, None
+def locate(x, *rest):
+    global probs
+    if rest or x.ndim != 1: return silero(x, *rest)  # Older faster-whisper.
+    if probs is None:
+        n = len(x) // step
+        parts = max(1, min(8, os.cpu_count() or 1, n // 4000))
+        edges = [n * i // parts for i in range(parts + 1)]
+        def part(i):
+            first = max(0, edges[i] - 2000)
+            return silero(x[first * step:edges[i + 1] * step].copy())[edges[i] - first:]
+        with ThreadPoolExecutor(parts) as threads: probs = np.concatenate(list(threads.map(part, range(parts))))
+    return probs
+vad.get_vad_model = lambda: locate
+if len(audio) <= ${cpuSeconds} * 16000 or not reason:
+    try: vad.get_speech_timestamps(audio)
+    except Exception: probs = None  # Transcription will repeat it and report the error.
+
+for device, kind, batch in tries:
+    if device == 'cpu' and len(audio) > ${cpuSeconds} * 16000:
+        print('CPU limit: ' + reason, file=sys.stderr, flush=True)
+        os._exit(1)
     try:
-        model = WhisperModel(sys.argv[2], device=device, compute_type=kind, cpu_threads=8, local_files_only=True)
-        segments, _ = BatchedInferencePipeline(model=model).transcribe(audio, beam_size=1, batch_size=batch,
-            vad_filter=True, without_timestamps=True, word_timestamps=True)
-        rows = [[round(float(w.start), 2), round(float(w.end), 2), w.word] for s in segments for w in s.words or []]
+        model = early.result() if early else load(device, kind)
+        pipeline = BatchedInferencePipeline(model=model)
+        def transcribe(**options):
+            segments, _ = pipeline.transcribe(audio, beam_size=1, batch_size=batch,
+                without_timestamps=True, word_timestamps=True, **options)
+            return [(s, [[float(w.start), float(w.end), w.word] for w in s.words or []]) for s in segments]
+        rows = [w for _, words in transcribe(vad_filter=True) for w in words]
         break
     except (RuntimeError, ValueError): # ValueError: this GPU can't do float16.
-        model = None
+        early = model = pipeline = None
         if device == 'cpu': raise
         if kind != 'float16': reason = 'CUDA failed'
-print(json.dumps(rows))
+
+# Speech from before and after long pauses shares a 30 s chunk and one language, so a French message
+# in an English podcast can cost the English around it. Where speech went without words, try again
+# with a chunk and a language for each stretch between pauses.
+def recover():
+    global rows
+    packs, spoken = [], np.array([w[0] for w in rows])
+    count = lambda a, b: int(((spoken >= a) & (spoken < b)).sum())
+    for s in vad.get_speech_timestamps(audio, vad.VadOptions(max_speech_duration_s=30, min_silence_duration_ms=160)):
+        a, b = s['start'] / 16000, s['end'] / 16000
+        if not packs or packs[-1][0] + b - a > 30: packs.append([0, []])
+        pack = packs[-1]
+        pack[0] += b - a
+        if pack[1] and a - pack[1][-1][1] < 2 and b - pack[1][-1][0] < 30: pack[1][-1][1] = b
+        else: pack[1].append([a, b])
+    retry = [clips for _, clips in packs if len(clips) > 1 and any(b - a > 2 and count(a, b) < (b - a) / 2 for a, b in clips)]
+    if not retry: return
+    found = transcribe(vad_filter=False, multilingual=True,
+        clip_timestamps=[dict(start=a, end=b) for clips in retry for a, b in clips])
+    for clips in retry:
+        a, b = clips[0][0] - 0.1, clips[-1][1]
+        words = [w for s, ws in found if s.avg_logprob > -0.6 for w in ws if a <= w[0] < b]
+        if len(words) > 1.2 * count(a, b): rows = sorted([w for w in rows if not a <= w[0] < b] + words)
+if probs is not None:
+    try: recover()
+    except (RuntimeError, TypeError, ValueError): pass  # An older faster-whisper, or no GPU memory left.
+
+# Whisper stretches the word after a pause back over it, and ends the word before one early.
+# Start each word where speech starts within it, and end it with the speech or the next word.
+if probs is not None:
+    p, tick = np.ravel(probs), step / 16000
+    for i, row in enumerate(rows):
+        start, end, _ = row
+        after = rows[i + 1][0] if i + 1 < len(rows) else len(audio) / 16000
+        first = int(start / tick)
+        heard = np.flatnonzero(p[first:max(first + 1, int(np.ceil(end / tick)))] >= 0.2)
+        if not len(heard): continue
+        if heard[0]: row[0] = max(start, (first + heard[0]) * tick)
+        last = first + heard[-1] + 1
+        if end <= (last + 1) * tick:
+            while last < len(p) and p[last] >= 0.35: last += 1
+        row[1] = min(max(row[0] + 0.02, last * tick), max(end, after), end + 1)
+print(json.dumps([[round(float(a), 2), round(float(b), 2), w] for a, b, w in rows]), flush=True)
+os._exit(0)  # Skip slow teardown.
 `;
 
 // Sentences of roughly 3-10 seconds. Alignment can stretch a word over a pause.
@@ -498,8 +579,8 @@ interface Engine {
 	backend: string;
 	note?: string;
 	models: string[];
-	preflight?: (signal?: AbortSignal) => Promise<void>;
-	transcribe: (wav: string, signal?: AbortSignal) => Promise<Segment[]>;
+	// Call decode to write the WAV, once this backend looks usable.
+	transcribe: (wav: string, decode: () => Promise<void>, signal?: AbortSignal) => Promise<Segment[]>;
 }
 const filesIn = (cwd: string, pattern: string) => existsSync(cwd) ? globSync(pattern, { cwd }).map(file => join(cwd, file)).filter(existsSync) : [];
 
@@ -534,19 +615,23 @@ function engines() {
 		const model = process.env.VIDEO_READ_FASTER_WHISPER_MODEL || [...models, "*faster*whisper*"].flatMap(name =>
 			modelCaches.flatMap(cache => filesIn(cache, `models--${name}/snapshots/*/model.bin`))).map(dirname)[0];
 		if (candidates.length && model && existsSync(join(model, "model.bin"))) {
-			let python = candidates[0];
-			const infer = (args: string[], timeout: number, signal?: AbortSignal) =>
-				run(python, ["-I", "-c", fasterWhisper, ...args], "faster-whisper", signal, timeout, { env: pythonEnv(python), threads: 8 });
-			choices.push({ backend: "faster-whisper", models: [join(model, "model.bin")],
-				async preflight(signal) {
-					let first: unknown;
-					for (python of candidates) {
-						try { await infer([], 30_000, signal); return; }
-						catch (err) { throwIfAborted(signal); first ??= err; }
+			choices.push({ backend: "faster-whisper", models: [join(model, "model.bin")], async transcribe(wav, decode, signal) {
+				let first: unknown, ready = false;
+				for (const python of candidates) {
+					try {
+						// Huge pages load the 1.6 GB of weights about 0.2 s faster.
+						const out = await run(python, ["-I", "-c", fasterWhisper, model], "faster-whisper", signal, 600_000,
+							{ env: { GLIBC_TUNABLES: "glibc.malloc.hugetlb=1", ...pythonEnv(python) }, threads: 8,
+								input: async () => { ready = true; await decode(); return wav + "\n"; } });
+						return sentences(JSON.parse(out.slice(out.indexOf("\n") + 1)));
+					} catch (err) {
+						throwIfAborted(signal);
+						first ??= err;
+						if (ready) break; // Only an environment that can't start is worth replacing.
 					}
-					throw first;
-				},
-				transcribe: async (wav, signal) => sentences(JSON.parse(await infer([wav, model], 600_000, signal))) });
+				}
+				throw first;
+			} });
 		} else if (candidates.length) missing.push("Local faster-whisper model not found. Set VIDEO_READ_FASTER_WHISPER_MODEL to a directory containing model.bin.");
 		else if (model) missing.push("Python not found. Set VIDEO_READ_FASTER_WHISPER_PYTHON.");
 	}
@@ -567,7 +652,7 @@ function engines() {
 		if (fallback && existsSync(fallback)) choices.push({ backend: "whisper-cli",
 			note: process.platform === "linux" && englishOnly.test(fallback) ? "English-only backend" : undefined,
 			models: turbo && turbo !== fallback ? [fallback, turbo] : [fallback],
-			transcribe: (wav, signal) => whisper(cli, fallback, turbo, wav, signal) });
+			transcribe: async (wav, decode, signal) => { await decode(); return whisper(cli, fallback, turbo, wav, signal); } });
 		else missing.push("Local whisper-cli model not found. Set VIDEO_READ_WHISPER_MODEL to a local GGML model.");
 	}
 	return { choices, missing };
@@ -596,7 +681,7 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 	const { choices, missing } = engines();
 	const indexes = choices.map(engine => {
 		// Key both candidate models so warm reads need no language probe.
-		const version = ["speech-v5-words", stream, engine.backend, ...engine.models.map(path => {
+		const version = ["speech-v6-words", stream, engine.backend, ...engine.models.map(path => {
 			const { size, mtimeMs } = statSync(path);
 			return [path, size, mtimeMs];
 		})];
@@ -633,42 +718,49 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 		throwIfAborted(signal);
 		failures.push(err instanceof VideoError ? err.message : "Local ASR failed");
 	}
-	// Check cold CUDA dependencies before writing up to 1 GiB of PCM. Keep CLI fallback.
-	if (indexes[0]?.preflight) {
-		try { await indexes[0].preflight(signal); }
-		catch (err) { failed(err); indexes.shift(); }
-	}
 	if (indexes.length) {
 		const dir = mkdtempSync(join(directory(), "asr-"));
 		const wav = join(dir, "audio.wav");
+		const done = new AbortController(), stop = signal ? AbortSignal.any([signal, done.signal]) : done.signal;
 		try {
 			// Align to the same file-relative clock as video, including delayed
 			// audio tracks and discontinuities. Do not copy tags or chapters.
-			const decode = (strict: string[]) => run(process.env.FFMPEG || "ffmpeg", ["-nostdin", "-y", "-v", "error", ...strict, "-filter_threads", "1", "-threads", "1", "-protocol_whitelist", "file", "-format_whitelist",
+			const extract = (strict: string[]) => run(process.env.FFMPEG || "ffmpeg", ["-nostdin", "-y", "-v", "error", ...strict, "-filter_threads", "1", "-threads", "1", "-protocol_whitelist", "file", "-format_whitelist",
 				"mov,matroska,avi,wav,mp3,ogg,flac,aac,aiff,caf,asf,mpeg,mpegts,flv", "-ss", ffmpegTime(start), "-i", resolve(opts.file),
 				"-map", `0:a:${stream}`, "-vn", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1",
 				"-af", "aresample=16000:async=1:first_pts=0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-				...(end === undefined ? [] : ["-t", ffmpegTime(end - start)]), "-fs", "1073741824", wav], "Audio stream decode", signal, 120_000);
+				...(end === undefined ? [] : ["-t", ffmpegTime(end - start)]), "-fs", "1073741824", wav], "Audio stream decode", stop, 120_000);
 			// MPEG-PS seeks can start mid-frame, and broadcast captures drop packets. A gap is silence.
-			await decode(["-xerror"]).catch(err => {
-				throwIfAborted(signal);
-				if (!/failed$/.test(err.message)) throw err;
-				return decode([]);
-			});
-			if (statSync(wav).size >= 1073741824) throw new VideoError("Audio too long. Search a shorter interval.");
+			async function write() {
+				await extract(["-xerror"]).catch(err => {
+					throwIfAborted(signal);
+					if (!/failed$/.test(err.message)) throw err;
+					return extract([]);
+				});
+				if (statSync(wav).size >= 1073741824) throw new VideoError("Audio too long. Search a shorter interval.");
+			}
+			let written: Promise<void> | undefined, unreadable: unknown;
+			const decode = () => written ??= write().catch(err => { unreadable = err; throw err; });
 			for (const engine of indexes) {
 				let segments: Segment[];
 				try {
-					segments = (await engine.transcribe(wav, signal)).map(s => ({ start: start + Math.max(0, s.start),
+					segments = (await engine.transcribe(wav, decode, signal)).map(s => ({ start: start + Math.max(0, s.start),
 						end: Math.min(end ?? Infinity, start + s.end), text: s.text.trim(),
 						...(s.words && { words: s.words.map(([t, word]): Word => [Number((start + t).toFixed(2)), word]) }),
 					})).filter(s => validSegment(s) && intelligible(s.text));
-				} catch (err) { failed(err); continue; }
+				} catch (err) {
+					if (unreadable) throw unreadable; // No backend can help.
+					failed(err);
+					continue;
+				}
 				throwIfAborted(signal);
 				save(engine.path, segments);
 				return result(engine, segments, false);
 			}
-		} finally { rmSync(dir, { recursive: true, force: true }); }
+		} finally {
+			done.abort(); // A backend can fail during the decode.
+			rmSync(dir, { recursive: true, force: true });
+		}
 	}
 	if (fallback) {
 		const { engine, segments } = fallback;
