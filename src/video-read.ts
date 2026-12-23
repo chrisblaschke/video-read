@@ -4,6 +4,7 @@ export { VideoError };
 import { compressAudio, decodeAudio, NoAudioError } from "./media-audio.ts";
 import { analyzeAudioEvents, analyzePacketStats, briefChanges, maxChangeSpan } from "./video-events.ts";
 import { heldSince, printTime, probeVideo, readFrames, validateCrop, videoWorkers, type FrameOptions, type VideoMeta } from "./video-frames.ts";
+import { startTranscript } from "./audio-text.ts";
 import { searchVideoSpeech, searchVideoText } from "./video-search.ts";
 import { generateStoryboard } from "./video-storyboard.ts";
 
@@ -277,6 +278,7 @@ export function videoReader() {
 			return { receipt: `${receipt}\nbudget left: ${framesLeft} frames, ${sheetsLeft} sheets, ${(bytesLeft/MiB).toFixed(2)} MiB`, blocks: media ? blocks : undefined };
 		}
 		const fail = new AbortController();
+		let cancelTranscript: (() => void) | undefined;
 		const stop = signal ? AbortSignal.any([signal, fail.signal]) : fail.signal;
 		try {
 			if (discovery) {
@@ -303,6 +305,8 @@ export function videoReader() {
 			const { plans, count } = planWindows(args, meta, framesLeft, streamError);
 			if (!allowance) throw new VideoError("Video budget reached for this request. Report inspected intervals and gaps.");
 			charge(1024 + plans.length * 512 + count * 256);
+			const heard = plans.filter(p => p.mode !== "frames").length;
+			if (!rawAudio && heard) cancelTranscript = startTranscript(path, stream, meta, heard, signal);
 			const results = await Promise.all(plans.map(async p => {
 				const { start, end, seconds, crop, maxEdge, mode } = p;
 				const [frames, audio] = await Promise.all([
@@ -329,6 +333,7 @@ export function videoReader() {
 						!frames.length && !audio ? " No samples in this window. Try a wider interval." : "") };
 			}));
 			const blocks = results.map(r => r.block);
+			if (!blocks.some(b => b.audio)) cancelTranscript?.();
 			const message = results.map(r => r.message).join("\n");
 			// Decide once, in input order, after every JPEG, receipt and FLAC is sized.
 			const clips = blocks.flatMap(({ audio }, i) => audio ? [{ audio, id: plans[i].id }] : []);
@@ -357,6 +362,9 @@ export function videoReader() {
 			}
 			charge(total);
 			return finish(message, blocks);
+		} catch (error) {
+			cancelTranscript?.();
+			throw error;
 		} finally {
 			fail.abort(); // Stop sibling decoders on the first failure.
 		}
