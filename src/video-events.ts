@@ -225,26 +225,34 @@ export async function briefChanges(path: string, meta: VideoMeta, opts: Range & 
 // Decode the range in parallel parts, each on the same clock as one long pass.
 // Returns how many pictures were read without a gap before the time ran out.
 async function smallFrames(path: string, meta: VideoMeta, start: number, rate: number, pictures: Uint8Array, signal?: AbortSignal) {
-	const total = pictures.length / cells, span = total / rate, deadline = performance.now() + 20_000;
-	const count = Math.min(60, Math.ceil(span / 20)), clock = videoClock(meta);
+	const total = pictures.length / cells, span = total / rate, deadline = performance.now() + 20_000, clock = videoClock(meta);
+	// As much CPU as a sparse read takes. Every decoder holds a dozen pictures, so 4K gets fewer of them.
+	const pixels = meta.width * meta.height, workers = Math.max(2, Math.min(videoWorkers, Math.floor(5e7 / pixels)));
 	// Begin each part just after a keyframe, or both sides of the cut would decode the same pictures.
 	// A recording can have a single keyframe, and then there is just one part.
-	const keys: number[] = [];
-	if (count > 1 || (meta.preroll && start)) {
-		const { pts, key } = await packets(path, meta, signal).catch(() => { throwIfAborted(signal); return { pts: [], key: [] }; });
-		for (let i = 0; i < pts.length; i++) if (key[i]) keys.push(clock.seconds(pts[i]));
-		keys.sort((a,b) => a - b);
+	const keys: { time: number; cost: number }[] = [];
+	let cost = 0; // Seconds on one core: roughly 0.7 per billion pixels and 0.12 per megabyte.
+	if (span > 20 || (meta.preroll && start)) {
+		const { pts, size, key } = await packets(path, meta, signal).catch(() => { throwIfAborted(signal); return { pts: [], size: [], key: [] }; });
+		const from = clock.boundary(start), to = clock.boundary(start + span);
+		for (let i = 0; i < pts.length; i++) {
+			if (key[i]) keys.push({ time: clock.seconds(pts[i]), cost });
+			if (pts[i] >= from && pts[i] < to) cost += pixels * 0.7e-9 + size[i] * 0.12e-6;
+		}
+		keys.sort((a,b) => a.time - b.time);
 	}
-	const edges = [0];
+	// Enough parts to keep every worker busy, and none so long that a slow decode wastes much of it.
+	const share = cost / Math.max(1, cost / 3, Math.min(2 * workers, cost * 4)), edges = [0];
+	let spent = 0;
 	for (const key of keys) {
 		// FFmpeg aims up to 0.13 s early in formats that are indexed by decode time.
-		const i = Math.ceil((key + 0.15 - start) * rate);
-		if (i - edges.at(-1)! >= total / count && total - i >= total / count / 2) edges.push(i);
+		const i = Math.ceil((key.time + 0.15 - start) * rate);
+		if (key.cost - spent < share || cost - key.cost < share / 2 || i <= edges.at(-1)! || i >= total) continue;
+		edges.push(i);
+		spent = key.cost;
 	}
 	const parts = edges.length;
 	edges.push(total);
-	// As much CPU as a sparse read takes. Every decoder holds a dozen pictures, so 4K gets fewer of them.
-	const pixels = meta.width * meta.height, workers = Math.max(2, Math.min(videoWorkers, Math.floor(5e7 / pixels)));
 	const threads = String(pixels > 9e6 ? 2 : Math.min(8, Math.floor(2 * videoWorkers / Math.min(parts, workers))));
 	// Over a long range, drop pictures that no other refers to if several come between two samples.
 	const skip = span > 300 && meta.fps && meta.fps >= 4 * rate ? ["-skip_frame", "noref"] : [];
@@ -252,7 +260,7 @@ async function smallFrames(path: string, meta: VideoMeta, start: number, rate: n
 	const read = await videoPool(parts, workers, signal, async (part, stop) => {
 		const first = edges[part], count = edges[part + 1] - first, from = start + first / rate;
 		// Without an index, a seek can land after the keyframe: start early and drop the extra.
-		const key = keys.findLast(t => t <= from) ?? from - 30;
+		const key = keys.findLast(k => k.time <= from)?.time ?? from - 30;
 		const lead = meta.preroll ? Math.floor(Math.min(from, from - key + meta.preroll) * rate) / rate : 0;
 		try {
 			// Frames before the seek point show what is still on screen when the part starts.
