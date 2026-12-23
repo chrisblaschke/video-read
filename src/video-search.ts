@@ -843,7 +843,8 @@ function openRapid({ bin, args, env }: Ocr, meta: VideoMeta, signal: AbortSignal
 		{ signal, timeout: 90_000, killSignal: "SIGKILL", stdio: ["pipe", "pipe", "ignore"], env: { ...process.env, ...env } });
 	proc.on("error", () => {});
 	proc.stdin.on("error", () => {}); // Reading reports the failure.
-	const lines = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
+	// A killed CUDA process takes seconds to go. Closing the reader ends a cancelled search at once.
+	const lines = createInterface({ input: proc.stdout, signal })[Symbol.asyncIterator]();
 	async function next() {
 		const { value, done } = await lines.next();
 		if (done) throw new VideoError("OCR failed");
