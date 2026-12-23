@@ -43,8 +43,8 @@ def psnr(a, b):
 
 def compare(old, new, dirs):
     """One verdict per call, with the details behind anything but `same`."""
-    if (old["error"], old["receipt"]) != (new["error"], new["receipt"]):
-        return "TEXT", f"  - {old['error'] or old['receipt']}\n  + {new['error'] or new['receipt']}"
+    if (old.get("error"), old["receipt"]) != (new.get("error"), new["receipt"]):
+        return "TEXT", f"  - {old.get('error') or old['receipt']}\n  + {new.get('error') or new['receipt']}"
     if old["media"] == new["media"]:
         return "same", ""
     files = [{p.name: p for p in sorted(d.glob("*"))} for d in dirs]
