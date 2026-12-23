@@ -13,33 +13,21 @@ const seconds = (n: number) => Number(n.toFixed(3));
 const wholeTrack = (meta: VideoMeta, windows: number) => meta.duration !== null && meta.duration <= 600 * windows;
 
 // Loading the speech model takes about as long as reading the frames, so do both at once:
-// the reader starts a whole-track transcript here and audioText picks it up.
-type Transcript = ReturnType<typeof searchVideoSpeech>;
-const started = new Map<string, { transcript: Transcript; cancel: () => void }>();
-const keyOf = (path: string, stream: number) => `${stream} ${path}`;
+// the reader starts a whole-track transcript here and passes it on to audioText.
+export type Transcript = { transcript: ReturnType<typeof searchVideoSpeech>; cancel: () => void };
 
-function transcribe(file: string, stream: number, range: { start?: number; end?: number }, signal?: AbortSignal) {
+function transcribe(file: string, stream: number, range: { start?: number; end?: number }, signal?: AbortSignal): Transcript {
 	const quit = new AbortController();
 	const transcript = searchVideoSpeech({ file, query: "*", stream, ...range, signal: signal ? AbortSignal.any([signal, quit.signal]) : quit.signal });
 	transcript.catch(() => {}); // Reported to whoever awaits it, which may be nobody.
 	return { transcript, cancel: () => quit.abort() };
 }
 
-// Returns how to cancel it, for a read that fails.
 export function startTranscript(path: string, stream: number, meta: VideoMeta, windows: number, signal?: AbortSignal) {
-	if (!meta.audioStreams || !wholeTrack(meta, windows)) return () => {};
-	const key = keyOf(path, stream), early = transcribe(path, stream, {}, signal);
-	started.get(key)?.cancel();
-	started.set(key, early);
-	return () => {
-		early.cancel();
-		if (started.get(key) === early) started.delete(key);
-	};
+	return meta.audioStreams && wholeTrack(meta, windows) ? transcribe(path, stream, {}, signal) : undefined;
 }
 
-export async function audioText(path: string, stream: number, blocks: VideoBlock[], signal?: AbortSignal) {
-	const early = started.get(keyOf(path, stream));
-	started.delete(keyOf(path, stream));
+export async function audioText(path: string, stream: number, blocks: VideoBlock[], signal?: AbortSignal, early?: Transcript) {
 	const windows = blocks.flatMap(({ label, audio }) => audio ? [{ label, start: audio.spans[0][0], end: audio.spans.at(-1)![1] }] : []);
 	if (!windows.length) { early?.cancel(); return ""; }
 	const meta = await probeVideo(path, signal);

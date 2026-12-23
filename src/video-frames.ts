@@ -30,18 +30,33 @@ export interface FrameOptions {
 export const videoWorkers = Math.min(10, Math.max(6, cpus().length - 2));
 // A 4K decoder holds about 200 MB, or 400 MB at 10 bits. Bound them together, however many reads run at once.
 const large = (meta: VideoMeta) => meta.width * meta.height > 6e6 ? /10|12/.test(meta.pixels ?? "") ? 2 : 1 : 0;
-let room = 8;
-const waiting: { size: number; go: () => void }[] = [];
-async function inRoom<T>(size: number, work: () => Promise<T>) {
-	if (waiting.length || room < size) await new Promise<void>(go => waiting.push({ size, go }));
-	else room -= size;
-	try { return await work(); } finally {
-		room += size;
+const decoders = gate(8);
+export const decoding = <T>(meta: VideoMeta, work: () => Promise<T>, signal?: AbortSignal) => large(meta) ? decoders(large(meta), work, signal) : work();
+// Runs work in order, while there is room for its size. Cancelled work leaves the queue at once.
+export function gate(room: number) {
+	const waiting: { size: number; go: () => void }[] = [];
+	function admit() {
 		while (waiting.length && room >= waiting[0].size) {
-			room -= waiting[0].size;
-			waiting.shift()!.go();
+			const next = waiting.shift()!;
+			room -= next.size;
+			next.go();
 		}
 	}
+	return async <T>(size: number, work: () => Promise<T>, signal?: AbortSignal) => {
+		if (signal?.aborted) throw cancelled();
+		if (!waiting.length && room >= size) room -= size;
+		else await new Promise<void>((resolve, reject) => {
+			const entry = { size, go() { signal?.removeEventListener("abort", leave); resolve(); } };
+			function leave() {
+				waiting.splice(waiting.indexOf(entry), 1);
+				admit();
+				reject(cancelled());
+			}
+			signal?.addEventListener("abort", leave, { once: true });
+			waiting.push(entry);
+		});
+		try { return await work(); } finally { room += size; admit(); }
+	};
 }
 export const jpegEncoder = ["-c:v", "mjpeg", "-pix_fmt", "yuvj444p", "-q:v", "6"];
 const maxPixels = 8192 * 4320;
@@ -443,7 +458,7 @@ export function splitPackets(stdout: Buffer, stderr: Buffer, rawSize?: number) {
 }
 
 async function decodeWindow(path: string, meta: VideoMeta, targets: number[], end: number,
-	{ maxEdge, crop }: Display, signal: AbortSignal | undefined, { rgb, every, horizon = Infinity, landing, lead = 0.25, threads = 2, keys = false }: { rgb?: Size; every?: number; horizon?: number; landing?: Landing; lead?: number; threads?: number; keys?: boolean }): Promise<Picture[]> {
+	{ maxEdge, crop, maxBytes }: Display & { maxBytes?: number }, signal: AbortSignal | undefined, { rgb, every, horizon = Infinity, landing, lead = 0.25, threads = 2, keys = false }: { rgb?: Size; every?: number; horizon?: number; landing?: Landing; lead?: number; threads?: number; keys?: boolean }): Promise<Picture[]> {
 	const start = targets[0];
 	const { x, y, width, height } = crop ?? { x: 0, y: 0, width: meta.width, height: meta.height };
 	const { boundary, seconds } = videoClock(meta);
@@ -507,8 +522,8 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 				"-fps_mode", "passthrough", "-enc_time_base", meta.timeBase, "-threads", "1",
 				...(rgb ? ["-c:v", "rawvideo", "-pix_fmt", "rgb24"] : jpegEncoder),
 				...packetIndex, "-f", rgb ? "rawvideo" : "image2pipe", "pipe:1",
-			], signal, keys || rgb ? { maxBuffer: 64 * 1024 * 1024 } : {});
-			return large(meta) ? inRoom(large(meta), run) : run();
+			], signal, keys || rgb || !maxBytes ? { maxBuffer: 64 * 1024 * 1024 } : {}); // One run can hold every picture of a text search.
+			return decoding(meta, run, signal);
 		};
 		// A cut-off recording ends in a partial packet. Drop it and retry, still failing on
 		// decoder errors: concealed damage and encrypted video look like real pictures.

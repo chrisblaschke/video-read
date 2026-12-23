@@ -2,7 +2,7 @@
 import { open } from "node:fs/promises";
 import { throwIfAborted, VideoError } from "./errors.ts";
 import { ffmpegTime } from "./media-audio.ts";
-import { cancelled, hardware, runVideoTool, videoClock, videoInput, videoPool, videoWorkers, type VideoMeta } from "./video-frames.ts";
+import { cancelled, decoding, hardware, runVideoTool, videoClock, videoInput, videoPool, videoWorkers, type VideoMeta } from "./video-frames.ts";
 
 type Span = { start: number; end: number };
 type Range = Partial<Span>;
@@ -219,7 +219,16 @@ export async function briefChanges(path: string, meta: VideoMeta, opts: Range & 
 	const scores = new Float32Array(memory.buffer, output(), count);
 	const ranked = Array.from(scores, (score, i) => ({ time: start + i / rate, score })).filter(m => m.score > 1.2).sort((a,b) => b.score - a.score || a.time - b.time);
 	// On a slow decode, report how far it got.
-	return { scannedTo: Math.min(end, start + count / rate), changes: pickDistinct(ranked, opts.limit ?? 10, (a,b) => Math.abs(a.time - b.time) < 3) };
+	const changes = pickDistinct(ranked, opts.limit ?? 10, (a,b) => Math.abs(a.time - b.time) < 3);
+	// Each compared picture is the last one before the middle of the next step, not always the one on screen at its time.
+	const clock = videoClock(meta), { pts } = changes.length ? await packets(path, meta, signal).catch(() => { throwIfAborted(signal); return { pts: [] as number[] }; }) : { pts: [] as number[] };
+	const shown = changes.map(({ time }) => {
+		const before = clock.boundary(time + 0.5 / rate);
+		let last = -Infinity;
+		for (let i = 0; i < pts.length; i++) if (pts[i] < before && pts[i] > last) last = pts[i];
+		return last > -Infinity ? Math.max(start, clock.seconds(last)) : time;
+	});
+	return { scannedTo: Math.min(end, start + count / rate), changes, shown };
 }
 
 // Decode the range in parallel parts, each on the same clock as one long pass.
@@ -266,10 +275,10 @@ async function smallFrames(path: string, meta: VideoMeta, start: number, rate: n
 		const lead = meta.preroll ? Math.floor(Math.min(from, from - key + meta.preroll) * rate) / rate : 0;
 		try {
 			// Frames before the seek point show what is still on screen when the part starts.
-			const decode = (extra: string[]) => runVideoTool("ffmpeg", ["-nostdin", "-filter_threads", "1", ...videoInput, ...extra, "-threads", threads, ...skip, "-noaccurate_seek", "-ss", ffmpegTime(from - lead),
+			const decode = (extra: string[]) => decoding(meta, () => runVideoTool("ffmpeg", ["-nostdin", "-filter_threads", "1", ...videoInput, ...extra, "-threads", threads, ...skip, "-noaccurate_seek", "-ss", ffmpegTime(from - lead),
 				"-i", path, "-map", `0:${meta.streamIndex}`, "-vf", `fps=${rate}:start_time=${lead},scale=${grid.width}:${grid.height}:flags=area,format=yuv420p`,
 				"-frames:v", String(count), "-threads", "1", "-f", "rawvideo", "pipe:1"], stop,
-				{ maxBuffer: (count + 1) * cells, timeout: Math.max(1, Math.ceil(deadline - performance.now())), partial: true, failure });
+				{ maxBuffer: (count + 1) * cells, timeout: Math.max(1, Math.ceil(deadline - performance.now())), partial: true, failure }), stop);
 			// Strict only in hardware, which drops damaged frames that software can still show.
 			const { stdout } = accelerated.length ? await decode(["-xerror", ...accelerated]).catch(error => {
 				if (stop.aborted || error.message !== failure) throw error;

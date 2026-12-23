@@ -206,13 +206,14 @@ export default function registerVideoRead(pi: VideoReadHost) {
 	async function execute(callId: string, args: VideoArgs, signal: AbortSignal | undefined, _update: unknown, ctx: Context) {
 		const run = videoRequest;
 		const stop = signal ? AbortSignal.any([signal, run.signal]) : run.signal;
+		let result: Awaited<ReturnType<typeof video>> | undefined;
 		try {
 			stop.throwIfAborted();
 			const clip = await mediaClip(ctx.cwd, args);
 			// Never charge a late read to the next request's reader.
 			stop.throwIfAborted();
 			const native = hears(ctx.model);
-			const result = await video(clip.path, clip.identity, args, stop, { rawAudio: native, pictures: sees(ctx.model) });
+			result = await video(clip.path, clip.identity, args, stop, { rawAudio: native, pictures: sees(ctx.model) });
 			const after = await mediaClip(ctx.cwd, args);
 			stop.throwIfAborted();
 			if (after.path !== clip.path || after.identity !== clip.identity) throw new VideoError("Recording changed during decoding.");
@@ -227,7 +228,7 @@ export default function registerVideoRead(pi: VideoReadHost) {
 			}
 			let text = result.receipt;
 			if (!native && audio) {
-				text += "\n" + await audioText(clip.path, stream, blocks, stop);
+				text += "\n" + await audioText(clip.path, stream, blocks, stop, result.transcript);
 				blocks = blocks.map(b => ({ ...b, audio: undefined }));
 			}
 			stop.throwIfAborted();
@@ -242,6 +243,7 @@ export default function registerVideoRead(pi: VideoReadHost) {
 			}
 			return { content: [{ type: "text" as const, text }], details: native ? { astraMedia: { audio, frames: images } } : { images } };
 		} catch (error) {
+			result?.undo(); // The model never gets it.
 			if (stop.aborted) {
 				if (run === videoRequest) resetMedia(); // Not when a newer run has already done so.
 				throw new DOMException("Media read cancelled.", "AbortError");

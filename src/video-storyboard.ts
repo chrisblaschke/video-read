@@ -3,7 +3,7 @@
 import { VideoError } from "./errors.ts";
 import { ffmpegTime } from "./media-audio.ts";
 import { analyzePacketStats, pickDistinct } from "./video-events.ts";
-import { cancelled, decodesApart, jpegEncoder, nearKeyframes, packetIndex, readThumbnails, runVideoTool, splitPackets, videoClock, videoInput, type VideoMeta } from "./video-frames.ts";
+import { cancelled, decodesApart, decoding, jpegEncoder, nearKeyframes, packetIndex, readThumbnails, runVideoTool, splitPackets, videoClock, videoInput, type VideoMeta } from "./video-frames.ts";
 
 const side = 4, capacity = side ** 2, byteLimit = 6 * 1024 * 1024;
 type StoryboardOptions = { start: number; end: number; samples: number; scene?: boolean; maxSheets?: number; maxBytes?: number };
@@ -66,11 +66,11 @@ async function sceneCandidates(path: string, meta: VideoMeta, start: number, end
 	try {
 		// Keep integer source PTS: input seeking resets pts_time without -copyts,
 		// and its rounded text can push a thumbnail past the actual cut.
-		const { stderr } = await runVideoTool("ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "info", "-nostats",
+		const { stderr } = await decoding(meta, () => runVideoTool("ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "info", "-nostats",
 			"-copyts", "-filter_threads", "1", "-skip_frame", "nokey", ...videoInput,
 			"-ss", ffmpegTime(start), "-t", ffmpegTime(end - start), "-i", path, "-map", `0:${meta.streamIndex}`, "-an",
 			"-vf", "scale=128:72,select='gt(scene,0.15)',metadata=print:key=lavfi.scene_score,showinfo", "-f", "null", "-"],
-			stop, { maxBuffer: 16 * 1024 * 1024 });
+			stop, { maxBuffer: 16 * 1024 * 1024 }), stop);
 		const clock = videoClock(meta);
 		const cuts: { time: number; score: number }[] = [];
 		let previous = -Infinity;

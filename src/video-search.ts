@@ -11,7 +11,7 @@ import { availableParallelism, homedir, release, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { ffmpegTime } from "./media-audio.ts";
-import { probeVideo, readKeyframes, readSparseJpegs, videoPool, videoWorkers, type VideoMeta } from "./video-frames.ts";
+import { gate, probeVideo, readKeyframes, readSparseJpegs, videoPool, videoWorkers, type VideoMeta } from "./video-frames.ts";
 import { packetScan, pickDistinct } from "./video-events.ts";
 
 interface Search {
@@ -709,13 +709,9 @@ function clip(s: Segment, start: number, stop: number): Segment {
 
 // Several reads can run at once. One model of each kind at a time saves GPU memory, and lets
 // the next read of the same recording find the index that this one is making.
-function inTurn<A, R>(work: (opts: A) => Promise<R>) {
-	let last: Promise<unknown> = Promise.resolve();
-	return (opts: A) => {
-		const next = last.then(() => work(opts));
-		last = next.catch(() => {});
-		return next;
-	};
+function inTurn<A extends { signal?: AbortSignal }, R>(work: (opts: A) => Promise<R>) {
+	const turn = gate(1);
+	return (opts: A) => turn(1, () => work(opts), opts.signal);
 }
 
 const validSegment = (s: Segment) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start && typeof s.text === "string";
@@ -1016,13 +1012,16 @@ function textScorer(query: string) {
 	};
 }
 
-function textHits(cards: Card[], query: string, limit: number) {
+// every: also list text that comes back later.
+function textHits(cards: Card[], query: string, limit: number, every = false) {
 	const queries = alternatives(query), scorers = queries.map(textScorer);
 	const results: (Card & { score: number })[] = [];
 	const seen = new Set<string>();
+	let previous = "";
 	for (const card of cards) {
-		const tokens = words(card.text), joined = tokens.join("");
-		if (!joined || seen.has(joined)) continue;
+		const tokens = words(card.text), joined = tokens.join(""), same = every ? joined === previous : seen.has(joined);
+		previous = joined;
+		if (!joined || same) continue;
 		seen.add(joined);
 		const score = Math.max(0, ...scorers.map(score => score(tokens, joined)));
 		if (score) results.push({ ...card, score });
@@ -1295,9 +1294,10 @@ async function deepen(read: (frames: Promise<Frame[]>[]) => Promise<Card[]>, opt
 	let slowest = 0, next = decode(batches[0]);
 	for (let i = 0; i < batches.length; i++) {
 		const begun = performance.now(), frames = next;
-		if (begun + slowest > deadline) break;
+		if (begun + slowest > deadline) return { found, complete: !opts.dense }; // Another dense search can go on from here.
 		next = decode(batches[i + 1]);
-		found.push(...await read(frames));
+		try { found.push(...await read(frames)); }
+		catch { throwIfAborted(signal); return { found, complete: false }; }
 		if (!opts.dense && certain(found)) return { found, complete: false };
 		slowest = Math.max(slowest, performance.now() - begun);
 	}
@@ -1316,7 +1316,7 @@ export const searchVideoText = inTurn(async (opts: Search & { maxCandidates?: nu
 		return { ocr, path: path(), deep: path(opts.dense ? "dense" : "deep") };
 	});
 	const valid = (c: Card) => Number.isFinite(c.pts) && typeof c.text === "string";
-	const show = (backend: string, cards: Card[], cached: boolean) => ({ hits: textHits(cards, opts.query, limit), indexedFrames: cards.length, backend, cached });
+	const show = (backend: string, cards: Card[], cached: boolean) => ({ hits: textHits(cards, opts.query, limit, opts.dense), indexedFrames: cards.length, backend, cached });
 	const searchable = alternatives(opts.query).some(q => words(q).length);
 	const found = (cards: Card[], score = 0.8) => !searchable || textHits(cards, opts.query, 1).some(h => h.score >= score);
 	for (const { ocr, deep } of indexes) {
@@ -1357,8 +1357,7 @@ export const searchVideoText = inTurn(async (opts: Search & { maxCandidates?: nu
 				}
 			} catch (err) { throwIfAborted(opts.signal); rapid?.close(); failure = err; continue; }
 			if (opts.maxCandidates !== undefined || (!opts.dense && found(cards))) return show(ocr.backend, cards, existing);
-			// If more fails, keep the first index, and don't stall again.
-			const more = await deepen(read, range, cards, cards => found(cards, 0.95), ocr.warm === undefined ? 48 : 96).catch(() => { throwIfAborted(opts.signal); return { found: [], complete: true }; });
+			const more = await deepen(read, range, cards, cards => found(cards, 0.95), ocr.warm === undefined ? 48 : 96);
 			cards = cards.concat(more.found).sort((a, b) => a.pts - b.pts);
 			save(more.complete ? deep : path, cards);
 			return show(ocr.backend, cards, existing && !more.found.length);

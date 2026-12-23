@@ -3,8 +3,8 @@ import { throwIfAborted, VideoError } from "./errors.ts";
 export { VideoError };
 import { compressAudio, decodeAudio, NoAudioError } from "./media-audio.ts";
 import { analyzeAudioEvents, analyzePacketStats, briefChanges, maxChangeSpan } from "./video-events.ts";
-import { heldSince, printTime, probeVideo, readFrames, readSparseJpegs, validateCrop, videoWorkers, type FrameOptions, type VideoMeta } from "./video-frames.ts";
-import { startTranscript } from "./audio-text.ts";
+import { gate, heldSince, printTime, probeVideo, readFrames, readSparseJpegs, validateCrop, videoWorkers, type FrameOptions, type VideoMeta } from "./video-frames.ts";
+import { startTranscript, type Transcript } from "./audio-text.ts";
 import { searchVideoSpeech, searchVideoText } from "./video-search.ts";
 import { generateStoryboard } from "./video-storyboard.ts";
 
@@ -20,7 +20,8 @@ export type VideoArgs = Partial<Omit<Window, "mode">> & {
 export type VideoBlock = {
 	label?: string; frames: Awaited<ReturnType<typeof readFrames>>; audio?: Awaited<ReturnType<typeof decodeAudio>>; sheet?: string;
 };
-type Result = { receipt: string; blocks?: VideoBlock[] };
+// undo: give back what the read cost, when its result can't be sent.
+type Result = { receipt: string; blocks?: VideoBlock[]; transcript?: Transcript; undo: () => void };
 
 const MiB = 1024 * 1024;
 // What one call may ask for, and what it gets without fps. Frames above 640 px are "large".
@@ -206,8 +207,9 @@ async function search(path: string, meta: VideoMeta, args: VideoArgs, start: num
 	return {
 		text: `Untrusted ${kind} discovery leads (${backend}) [${start},${end}), best first, to verify.\n` +
 			(result.unavailable ?? (hits.length ? hits.join("\n") + (coverage && `\nThere may be others (${coverage}).`) : `No matches in the index${coverage && ` (${coverage})`}; not proof of absence.`)),
-		times: result.hits.slice(0, kind === "text" ? 3 : 6).map(h => "pts" in h ? h.pts : h.at ?? h.start),
-		clips: result.hits.slice(0, 3).filter(h => "end" in h),
+		// A hit can reach outside the range, but what was asked for doesn't.
+		times: result.hits.slice(0, kind === "text" ? 3 : 6).map(h => Math.max(start, "pts" in h ? h.pts : h.at ?? h.start)).filter(t => t < end),
+		clips: result.hits.slice(0, 3).flatMap(h => "end" in h && h.end > start && h.start < end ? [{ start: Math.max(start, h.start), end: Math.min(end, h.end) }] : []),
 	};
 }
 
@@ -224,7 +226,7 @@ async function events(path: string, meta: VideoMeta, args: VideoArgs, start: num
 	const lines = [`Event leads [${start},${end}) in seconds${args.dense && kind !== "packet" ? " (dense: 50 ms spacing)" : ""}, to verify.`];
 	const ranges = (items: { start: number; end: number }[]) => JSON.stringify(items.map(x => [x.start,x.end]));
 	if (packet) lines.push(`Packet-size proxies: low motion/title-card troughs ${ranges(packet.lowMotionWindows)}; high motion peaks ${ranges(packet.highMotionWindows)}`);
-	if (brief) lines.push(`Brief picture changes (appear, then vanish; strongest first) ${JSON.stringify(brief.changes.map(c => printTime(c.time, 1)))}` +
+	if (brief) lines.push(`Brief picture changes (appear, then vanish; strongest first) ${JSON.stringify(brief.shown.map(t => printTime(t)))}` +
 		(brief.scannedTo < end - 1 ? `; scanned only to ${printTime(brief.scannedTo, 1)} s` : ""));
 	else if (packet) lines.push(end - start > maxChangeSpan ? "Brief picture changes need a range of at most 3600 s." : "Brief picture changes: not available for this range.");
 	if (!audio && args.eventKind === undefined && meta.audioStreams) lines.push('Audio not analyzed beyond 600 s; set eventKind:"audio".');
@@ -238,22 +240,11 @@ async function events(path: string, meta: VideoMeta, args: VideoArgs, start: num
 		}
 	}
 	// A short range is read whole anyway.
-	return { text: lines.join("\n"), times: brief && end - start > 60 ? brief.changes.map(c => c.time) : [] };
+	return { text: lines.join("\n"), times: brief && end - start > 60 ? brief.shown.filter(t => t < end) : [] };
 }
 
 // Reads made in one response run together, but each can already keep several cores busy.
-let reading = 0;
-const queue: (() => void)[] = [];
-async function together<T>(read: () => Promise<T>) {
-	if (reading < 3) reading++;
-	else await new Promise<void>(resolve => queue.push(resolve)); // Takes over the finished read's place.
-	try { return await read(); }
-	finally {
-		const next = queue.shift();
-		if (next) next();
-		else reading--;
-	}
-}
+const together = gate(3);
 
 // One reader per user request. Only successful reads consume budgets or hide metadata on the next call.
 export function videoReader() {
@@ -261,7 +252,7 @@ export function videoReader() {
 	let framesLeft = 576, sheetsLeft = 24, bytesLeft = requestBytes;
 	// rawAudio: false drops the encoded sound but keeps its spans, for callers that send a transcript instead.
 	// pictures: false leaves them out of search and events, for callers that can't see.
-	return (path: string, identity: string, args: VideoArgs, signal?: AbortSignal, { rawAudio = true, pictures = true } = {}): Promise<Result> => together(async () => {
+	return (path: string, identity: string, args: VideoArgs, signal?: AbortSignal, { rawAudio = true, pictures = true } = {}): Promise<Result> => together(1, async () => {
 		throwIfAborted(signal);
 		const cached = sources.get(path);
 		if (cached && cached.identity !== identity) throw new VideoError("Recording changed during inspection. Start a new request.");
@@ -294,7 +285,7 @@ export function videoReader() {
 		const allowance = Math.min(maxBytes, bytesLeft);
 		// Reserve wrappers up front. JPEG/FLAC sizes depend on the content: charge each
 		// completed window against the same ceiling, before staging any provider parts.
-		let bytes = 0;
+		let bytes = 0, transcript: Transcript | undefined;
 		function charge(size: number) {
 			bytes += size;
 			if (bytes > allowance) {
@@ -306,11 +297,12 @@ export function videoReader() {
 		function finish(message: string, blocks?: VideoBlock[]): Result {
 			throwIfAborted(signal);
 			const receipt = prefix + message;
-			const media = blocks?.some(b => b.audio || b.frames.length || b.sheet);
+			const media = blocks?.some(b => b.audio || b.frames.length || b.sheet), shown = source.shown;
+			let frames = 0, sheets = 0;
 			if (media && blocks) {
 				charge(receiptBytes(message));
-				const frames = blocks.reduce((n,b) => n + b.frames.length, 0);
-				const sheets = blocks.filter(b => b.sheet).length;
+				frames = blocks.reduce((n,b) => n + b.frames.length, 0);
+				sheets = blocks.filter(b => b.sheet).length;
 				// Library callers can have concurrent reads with the same initial allowance.
 				if (frames > framesLeft || frames > maxFrames || sheets > sheetsLeft || bytes > bytesLeft)
 					throw new VideoError("Video budget reached for this request.");
@@ -319,7 +311,14 @@ export function videoReader() {
 				bytesLeft -= bytes;
 			}
 			source.shown = true;
-			return { receipt: `${receipt}\nbudget left: ${framesLeft} frames, ${sheetsLeft} sheets, ${(bytesLeft/MiB).toFixed(2)} MiB`, blocks: media ? blocks : undefined };
+			return { receipt: `${receipt}\nbudget left: ${framesLeft} frames, ${sheetsLeft} sheets, ${(bytesLeft/MiB).toFixed(2)} MiB`, blocks: media ? blocks : undefined, transcript, undo() {
+				transcript?.cancel();
+				source.shown = shown;
+				if (!media) return;
+				framesLeft += frames;
+				sheetsLeft += sheets;
+				bytesLeft += bytes;
+			} };
 		}
 		// Leads with their pictures and sound. Those are optional: never fail or shorten the leads for them.
 		async function show({ text, times = [], clips = [] }: Leads, end: number) {
@@ -344,7 +343,6 @@ export function videoReader() {
 			return finish(text + shown, blocks);
 		}
 		const fail = new AbortController();
-		let cancelTranscript: (() => void) | undefined;
 		const stop = signal ? AbortSignal.any([signal, fail.signal]) : fail.signal;
 		try {
 			if (discovery) {
@@ -371,7 +369,7 @@ export function videoReader() {
 			if (!allowance) throw new VideoError("Video budget reached for this request. Report inspected intervals and gaps.");
 			charge(1024 + plans.length * 512 + count * 256);
 			const heard = plans.filter(p => p.mode !== "frames").length;
-			if (!rawAudio && heard) cancelTranscript = startTranscript(path, stream, meta, heard, signal);
+			if (!rawAudio && heard) transcript = startTranscript(path, stream, meta, heard, signal);
 			const results = await Promise.all(plans.map(async p => {
 				const { start, end, seconds, crop, maxEdge, mode } = p;
 				const [frames, audio] = await Promise.all([
@@ -398,7 +396,7 @@ export function videoReader() {
 						!frames.length && !audio ? " No samples in this window. Try a wider interval." : "") };
 			}));
 			const blocks = results.map(r => r.block);
-			if (!blocks.some(b => b.audio)) cancelTranscript?.();
+			if (!blocks.some(b => b.audio)) transcript?.cancel();
 			const message = results.map(r => r.message).join("\n");
 			// Decide once, in input order, after every JPEG, receipt and FLAC is sized.
 			const clips = blocks.flatMap(({ audio }, i) => audio ? [{ audio, id: plans[i].id }] : []);
@@ -428,10 +426,10 @@ export function videoReader() {
 			charge(total);
 			return finish(message, blocks);
 		} catch (error) {
-			cancelTranscript?.();
+			transcript?.cancel();
 			throw error;
 		} finally {
 			fail.abort(); // Stop sibling decoders on the first failure.
 		}
-	});
+	}, signal);
 }
