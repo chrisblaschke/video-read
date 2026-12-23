@@ -7,7 +7,7 @@ import {
 	accessSync, closeSync, constants, existsSync, fstatSync, globSync, lstatSync, mkdirSync, mkdtempSync, openSync,
 	readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync,
 } from "node:fs";
-import { availableParallelism, homedir, tmpdir } from "node:os";
+import { availableParallelism, homedir, release, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { ffmpegTime } from "./media-audio.ts";
 import { probeVideo, readKeyframes, readSparseJpegs, videoPool, type VideoMeta } from "./video-frames.ts";
@@ -463,11 +463,11 @@ async function detectLanguage(cli: string, turbo: string, wav: string, seconds: 
 const englishOnly = /\.en(?:-[^.]+)?\.bin$/i;
 const autoLanguage = (model: string) => process.platform === "linux" && !englishOnly.test(model);
 
-async function whisper(cli: string, fallback: string, turbo: string | undefined, wav: string, signal?: AbortSignal) {
+async function whisper(cli: string, fallback: string, turbo: string | undefined, wav: string, signal?: AbortSignal, detect = detectLanguage) {
 	// The decoder always writes mono 16 kHz s16. Use size only to choose
 	// whole-second seams; the last worker reads through EOF.
 	const seconds = Math.floor(statSync(wav).size / 32_000);
-	const language = turbo ? await detectLanguage(cli, turbo, wav, seconds, signal) : autoLanguage(fallback) ? "auto" : "en";
+	const language = turbo ? await detect(cli, turbo, wav, seconds, signal) : autoLanguage(fallback) ? "auto" : "en";
 	if (language === null) return [];
 	const model = turbo && language !== "en" ? turbo : fallback;
 	// Keep Metal enabled. M4 Max: three turbo-q5 workers edged out two;
@@ -494,8 +494,21 @@ async function whisper(cli: string, fallback: string, turbo: string | undefined,
 	return workers === 1 ? chunks[0].rows : mergeSpeech(chunks);
 }
 
+// Apple's recognizer runs on the Neural Engine, so it doesn't slow a language check on the GPU. On an
+// M4 Max, two processes of up to four slices each were fastest.
+async function appleSpeech(bin: string, wav: string, signal?: AbortSignal) {
+	const seconds = statSync(wav).size / 32_000, slices = Math.max(1, Math.min(8, Math.round(seconds / 60)));
+	const workers = Math.min(2, slices), edge = (i: number) => i === slices ? seconds + 1 : Math.floor(i * seconds / slices);
+	const rows = await videoPool(workers, workers, signal, async (i, stop) => {
+		const mine = Array.from({ length: slices }, (_, n) => n).slice(Math.ceil(i * slices / workers), Math.ceil((i + 1) * slices / workers));
+		return JSON.parse(await run(bin, [wav, ...mine.flatMap(n => [String(edge(n)), String(edge(n + 1))])], "Apple speech", stop, 600_000));
+	}, 630_000);
+	return sentences(rows.flat());
+}
+
 interface Engine {
 	backend: string;
+	build?: string;
 	note?: string;
 	models: string[];
 	preflight?: (signal?: AbortSignal) => Promise<void>;
@@ -551,13 +564,35 @@ function engines() {
 		else if (model) missing.push("Python not found. Set VIDEO_READ_FASTER_WHISPER_PYTHON.");
 	}
 	const cli = process.env.WHISPER_CLI || executable("whisper-cli");
+	let spoken: ReturnType<typeof detectLanguage> | undefined;
+	const detect: typeof detectLanguage = (...args) => spoken ??= detectLanguage(...args);
+	// An explicit model pin takes precedence over local model discovery.
+	const pinned = process.env.VIDEO_READ_WHISPER_MODEL || process.env.WHISPER_MODEL;
+	let turbo: string | undefined;
+	if (process.platform === "darwin" && !pinned && Number(release().split(".")[0]) >= 25) { // macOS 26
+		let bin: string | undefined;
+		choices.push({ backend: "apple-speech", build: sourceHash(speechSource) + release(), models: [],
+			async preflight(signal) {
+				bin = await swiftTool("video-read-speech", speechSource, signal);
+				if (!bin) throw new VideoError("Apple speech needs Command Line Tools: xcode-select --install");
+			},
+			async transcribe(wav, signal) {
+				// Most speech searches are English, so transcribe while Whisper checks the language.
+				const stop = new AbortController();
+				const words = appleSpeech(bin!, wav, AbortSignal.any([stop.signal, ...(signal ? [signal] : [])]));
+				words.catch(() => {});
+				try {
+					const language = cli && turbo ? await detect(cli, turbo, wav, Math.floor(statSync(wav).size / 32_000), signal) : "en";
+					if (language === null) return [];
+					if (language !== "en") throw new VideoError("Apple speech is used for English only");
+					return await words;
+				} finally { stop.abort(); }
+			} });
+	}
 	if (cli) {
 		const dirs = [".cache/whisper", ".local/share/whisper.cpp/models", ".local/share/whisper"].map(dir => join(home, dir));
 		if (process.platform === "darwin") dirs.push("/opt/homebrew/share/whisper-cpp", "/usr/local/share/whisper-cpp");
 		const find = (...names: string[]) => names.flatMap(name => dirs.map(dir => join(dir, `ggml-${name}.bin`))).find(existsSync);
-		// An explicit model pin takes precedence over local model discovery.
-		const pinned = process.env.VIDEO_READ_WHISPER_MODEL || process.env.WHISPER_MODEL;
-		let turbo: string | undefined;
 		if (process.platform === "darwin") {
 			if (pinned) turbo = /ggml-large-v3-turbo.*\.bin$/.test(pinned) ? pinned : undefined;
 			else turbo = find("large-v3-turbo-q5_0", "large-v3-turbo") ??
@@ -567,7 +602,7 @@ function engines() {
 		if (fallback && existsSync(fallback)) choices.push({ backend: "whisper-cli",
 			note: process.platform === "linux" && englishOnly.test(fallback) ? "English-only backend" : undefined,
 			models: turbo && turbo !== fallback ? [fallback, turbo] : [fallback],
-			transcribe: (wav, signal) => whisper(cli, fallback, turbo, wav, signal) });
+			transcribe: (wav, signal) => whisper(cli, fallback, turbo, wav, signal, detect) });
 		else missing.push("Local whisper-cli model not found. Set VIDEO_READ_WHISPER_MODEL to a local GGML model.");
 	}
 	return { choices, missing };
@@ -596,7 +631,7 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 	const { choices, missing } = engines();
 	const indexes = choices.map(engine => {
 		// Key both candidate models so warm reads need no language probe.
-		const version = ["speech-v5-words", stream, engine.backend, ...engine.models.map(path => {
+		const version = ["speech-v5-words", stream, engine.backend, ...(engine.build ? [engine.build] : []), ...engine.models.map(path => {
 			const { size, mtimeMs } = statSync(path);
 			return [path, size, mtimeMs];
 		})];
@@ -680,41 +715,128 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 			"Install whisper-cli and set VIDEO_READ_WHISPER_MODEL to a local GGML model, or install faster-whisper." };
 }
 
+// Prints [[start, end, word], ...] for each START END slice (seconds) of a mono 16 kHz WAV, using only an
+// English model that macOS already has. It never downloads one.
+const speechSource = `
+import AVFoundation
+import Foundation
+import Speech
+struct Word { let start, end: Double; let text: String }
+#if compiler(>=6.2)
+@available(macOS 26.0, *)
+func transcribe(_ path: String, _ start: Double, _ end: Double, _ locale: Locale) async throws -> [Word] {
+    let file = try AVAudioFile(forReading: URL(fileURLWithPath: path), commonFormat: .pcmFormatInt16, interleaved: true)
+    let format = file.processingFormat, rate = format.sampleRate
+    // Hear 2 s around the slice, and keep the words that start inside it.
+    let first = max(0, start - 2), last = min(file.length, AVAudioFramePosition((end + 2) * rate))
+    file.framePosition = AVAudioFramePosition(first * rate)
+    let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [.audioTimeRange])
+    guard await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber], considering: format) == format else { exit(3) }
+    let analyzer = SpeechAnalyzer(modules: [transcriber])
+    let words = Task {
+        var words: [Word] = []
+        for try await result in transcriber.results {
+            for run in result.text.runs {
+                guard let range = run.audioTimeRange else { continue }
+                let from = first + range.start.seconds
+                if from >= start && from < end { words.append(Word(start: from, end: first + range.end.seconds, text: String(result.text[run.range].characters))) }
+            }
+        }
+        return words
+    }
+    let (audio, feed) = AsyncStream.makeStream(of: AnalyzerInput.self)
+    while file.framePosition < last {
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 160_000) else { exit(1) }
+        try file.read(into: buffer, frameCount: AVAudioFrameCount(min(160_000, last - file.framePosition)))
+        if buffer.frameLength == 0 { break }
+        feed.yield(AnalyzerInput(buffer: buffer))
+    }
+    feed.finish()
+    if let heard = try await analyzer.analyzeSequence(audio) { try await analyzer.finalizeAndFinish(through: heard) }
+    else { await analyzer.cancelAndFinishNow() }
+    return try await words.value
+}
+func main() async throws {
+    let path = CommandLine.arguments[1], times = CommandLine.arguments.dropFirst(2).compactMap(Double.init)
+    guard #available(macOS 26.0, *), SpeechTranscriber.isAvailable,
+        let locale = await SpeechTranscriber.installedLocales.first(where: { $0.identifier(.bcp47) == "en-US" }) else { exit(3) }
+    let words = try await withThrowingTaskGroup(of: (Int, [Word]).self) { group in
+        for i in stride(from: 0, to: times.count, by: 2) { group.addTask { (i, try await transcribe(path, times[i], times[i + 1], locale)) } }
+        var slices: [Int: [Word]] = [:]
+        for try await (i, words) in group { slices[i] = words }
+        return slices.sorted { $0.key < $1.key }.flatMap { $0.value }
+    }
+    let rows = try words.map { "[" + String($0.start) + "," + String($0.end) + "," + String(decoding: try JSONEncoder().encode($0.text), as: UTF8.self) + "]" }
+    print("[" + rows.joined(separator: ",") + "]")
+}
+try await main()
+#else
+exit(3)
+#endif
+`;
+
 const visionSource = `
 import Foundation
 import Vision
+let detect = CommandLine.arguments.count > 1
+func show(_ lines: [String]) throws { print(String(decoding: try JSONEncoder().encode(lines), as: UTF8.self)) }
+#if compiler(>=6.0)
+// Same text as the older request below, which reads one frame at a time per process.
+if #available(macOS 15.0, *) {
+    var setup = RecognizeTextRequest()
+    setup.recognitionLevel = .accurate
+    setup.recognitionLanguages = [Locale.Language(identifier: "en-US")]
+    setup.automaticallyDetectsLanguage = detect
+    setup.usesLanguageCorrection = false
+    let request = setup
+    var frames: [Data] = []
+    while let line = readLine() {
+        guard let data = Data(base64Encoded: line) else { exit(1) }
+        frames.append(data)
+    }
+    var texts = [[String]](repeating: [], count: frames.count)
+    try await withThrowingTaskGroup(of: (Int, [String]).self) { group in
+        for (i, frame) in frames.enumerated() {
+            if i >= 12, let (done, lines) = try await group.next() { texts[done] = lines }
+            group.addTask { (i, try await request.perform(on: frame).compactMap { $0.topCandidates(1).first?.string }) }
+        }
+        for try await (done, lines) in group { texts[done] = lines }
+    }
+    for lines in texts { try show(lines) }
+    exit(0)
+}
+#endif
 while let line = readLine() {
     try autoreleasepool {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["en-US"]
-        if #available(macOS 13.0, *) { request.automaticallyDetectsLanguage = CommandLine.arguments.count > 1 }
+        if #available(macOS 13.0, *) { request.automaticallyDetectsLanguage = detect }
         request.usesLanguageCorrection = false
         guard let data = Data(base64Encoded: line) else { exit(1) }
         try VNImageRequestHandler(data: data, options: [:]).perform([request])
-        let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-        print(String(decoding: try JSONEncoder().encode(lines), as: UTF8.self))
+        try show((request.results ?? []).compactMap { $0.topCandidates(1).first?.string })
     }
 }
 `;
-const visionHash = createHash("sha256").update(visionSource).digest("hex").slice(0, 16);
-let visionCompileFailed = false;
-async function vision(signal?: AbortSignal) {
+const sourceHash = (source: string) => createHash("sha256").update(source).digest("hex").slice(0, 16);
+const uncompiled = new Set<string>();
+async function swiftTool(name: string, source: string, signal?: AbortSignal) {
 	// macOS keeps the models it compiles for the Neural Engine, which can take a minute, under the program's
 	// signing identifier. For a local build that is the file name given to the linker, so never vary it.
-	const name = "video-read-ocr", path = join(directory("bin", visionHash), name);
+	const path = join(directory("bin", sourceHash(source)), name);
 	if (existsSync(path)) return path;
-	if (visionCompileFailed || !executable("swiftc")) return;
+	if (uncompiled.has(name) || !executable("swiftc")) return;
 	const temp = mkdtempSync(join(directory("bin"), "build-"));
 	try {
 		// /usr/bin/swiftc is a GUI installer stub when Command Line Tools are missing.
 		await run("xcode-select", ["-p"], "Developer tools check", signal, 2000);
-		await run("swiftc", ["-", "-o", join(temp, name)], "Vision compiler", signal, 90_000, { input: visionSource });
+		await run("swiftc", ["-", "-o", join(temp, name)], "Swift compiler", signal, 90_000, { input: source });
 		renameSync(join(temp, name), path);
 		return path;
 	} catch {
 		throwIfAborted(signal);
-		visionCompileFailed = true;
+		uncompiled.add(name);
 	} finally { rmSync(temp, { recursive: true, force: true }); }
 }
 
@@ -865,11 +987,12 @@ const rapidHash = createHash("sha256").update(rapidSource).digest("hex").slice(0
 
 async function ocrBackends(query: string, signal?: AbortSignal) {
 	if (process.platform === "darwin") {
-		const bin = await vision(signal);
+		const bin = await swiftTool("video-read-ocr", visionSource, signal);
 		// "en-US" reads Latin and Cyrillic. Detecting the language adds other scripts but takes
 		// several times longer, so do that only when the query is in one of them.
 		const args = /[^\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Common}\p{Script=Inherited}]/u.test(query) ? ["detect-language"] : [];
-		if (bin) return [{ backend: "vision", version: [visionHash, ...args], bin, args, shards: 4, lines: true, warm: true }];
+		const parallel = Number(release().split(".")[0]) >= 24; // macOS 15 reads frames side by side in one process.
+		if (bin) return [{ backend: "vision", version: [sourceHash(visionSource), ...args], bin, args, shards: parallel ? 1 : 4, lines: true, warm: !parallel }];
 	}
 	const out: Ocr[] = [], bin = executable("tesseract"), pin = process.env.VIDEO_READ_OCR_PYTHON;
 	const python = process.platform === "linux" || pin ? pythons("rapidocr", pin).find(path => pin || path !== executable("python3")) : undefined;
