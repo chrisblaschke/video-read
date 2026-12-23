@@ -78,6 +78,13 @@ function silentVideo(meta: VideoMeta) {
 	return `No audio track in this video (duration: ${meta.duration === null ? "unknown" : meta.duration + "s"}, video: ${meta.width}x${meta.height}, 0 audio streams). Use frames or storyboard.`;
 }
 
+// Where these windows would look for frames, before the recording's length is known. A wrong guess only costs time.
+const likelySeeks = (args: VideoArgs) => (Array.isArray(args.windows) ? args.windows.slice(0, maxWindows) : [args]).flatMap(w => {
+	const { start = -1, end = -1, mode = args.mode, fps = args.fps ?? Math.min(2, maxFrames / (end - start)) } = w ?? {};
+	if (mode === "audio" || !(start >= 0 && end > start && end < 1e6 && fps > 0)) return [];
+	return Array.from({ length: Math.min(maxFrames, Math.ceil((end - start) * fps)) }, (_, i) => Math.max(0, start + i / fps - 0.002));
+});
+
 function planWindows(args: VideoArgs, meta: VideoMeta, framesLeft: number, streamError?: string) {
 	if (args.windows !== undefined && (!Array.isArray(args.windows) || !args.windows.length || args.windows.length > maxWindows ||
 		["start", "end"].some(k => Object.hasOwn(args, k))))
@@ -235,7 +242,7 @@ export function videoReader() {
 			throw new VideoError("dense and scene must be booleans.");
 		const cached = sources.get(path);
 		if (cached && cached.identity !== identity) throw new VideoError("Recording changed during inspection. Start a new request.");
-		const source = cached ?? { identity, meta: await probeVideo(path, signal), shown: false };
+		const source = cached ?? { identity, meta: await probeVideo(path, signal, discovery ? [] : likelySeeks(args)), shown: false };
 		sources.set(path, source);
 		const { meta } = source;
 		const info = { duration: meta.duration, width: meta.width, height: meta.height, fps: meta.fps, audioStreams: meta.audioStreams };

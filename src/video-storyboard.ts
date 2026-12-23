@@ -3,7 +3,7 @@
 import { VideoError } from "./errors.ts";
 import { ffmpegTime } from "./media-audio.ts";
 import { analyzePacketStats, pickDistinct } from "./video-events.ts";
-import { cancelled, jpegEncoder, readThumbnails, runVideoTool, videoClock, videoInput, videoPool, type VideoMeta } from "./video-frames.ts";
+import { cancelled, decodesApart, jpegEncoder, nearKeyframes, packetIndex, readThumbnails, runVideoTool, splitPackets, videoClock, videoInput, type VideoMeta } from "./video-frames.ts";
 
 const side = 4, capacity = side ** 2, byteLimit = 6 * 1024 * 1024;
 type StoryboardOptions = { start: number; end: number; samples: number; scene?: boolean; maxSheets?: number; maxBytes?: number };
@@ -89,10 +89,13 @@ async function sceneCandidates(path: string, meta: VideoMeta, start: number, end
 	}
 }
 
+const uniform = (start: number, end: number, n: number) => Array.from({ length: n }, (_, i) => start + i * (end - start) / n);
+const hybridGrid = (samples: number) => Math.round(samples * 0.8);
+
 export function storyboardTimes(start: number, end: number, samples: number, candidates: readonly number[] = [],
 	{ minSpacingSec }: { minSpacingSec?: number } = {}) {
-	const grid = (n: number) => Array.from({ length: n }, (_, i) => start + i * (end - start) / n);
-	const count = Math.round(samples * 0.8), step = (end - start) / count;
+	const grid = (n: number) => uniform(start, end, n);
+	const count = hybridGrid(samples), step = (end - start) / count;
 	const spacing = minSpacingSec === undefined ? 0.35 * step : Math.min(minSpacingSec, 0.35 * step);
 	const times = pickDistinct(candidates.filter(t => t >= start && t < end), samples,
 		(a,b) => Math.abs(a-b) < spacing, grid(count));
@@ -107,15 +110,27 @@ export function storyboardTimes(start: number, end: number, samples: number, can
 	return { targets: times.sort((a,b) => a - b), sampling: "hybrid" as const };
 }
 
-async function storyboardPlan(path: string, meta: VideoMeta, opts: StoryboardOptions, signal?: AbortSignal) {
+type Tiles = Awaited<ReturnType<typeof readThumbnails>>;
+async function storyboardFrames(path: string, meta: VideoMeta, opts: StoryboardOptions, size: ReturnType<typeof tileSize>, signal: AbortSignal) {
 	const { start, end, samples } = opts;
+	const slack = 0.15 * (end - start) / samples;
+	const read = async (targets: number[]) => readThumbnails(path, meta, opts.scene ? targets : await nearKeyframes(path, meta, targets, slack, signal), end, size, signal);
 	if (opts.scene) {
 		const cuts = await sceneCandidates(path, meta, start, end, signal);
-		const plan = storyboardTimes(start, end, samples, cuts, { minSpacingSec: 0.5 });
-		if (plan.sampling !== "uniform") return { targets: plan.targets, sampling: "scene" as const };
+		const { targets, sampling } = storyboardTimes(start, end, samples, cuts, { minSpacingSec: 0.5 });
+		if (sampling !== "uniform") return { frames: await read(targets), sampling: "scene" as const };
 	}
-	const candidates = end - start > 900 && samples >= 48 ? await packetCandidates(path, meta, start, end, signal) : [];
-	return storyboardTimes(start, end, samples, candidates);
+	if (end - start <= 900 || samples < 48) return { frames: await read(storyboardTimes(start, end, samples).targets), sampling: "uniform" as const };
+	// Scanning a long file can take longer than decoding. Meanwhile, read the uniform part of a hybrid plan.
+	const grid = uniform(start, end, hybridGrid(samples)), known = new Set(grid);
+	const scan = packetCandidates(path, meta, start, end, signal);
+	scan.catch(() => {});
+	const early = await decodesApart(path, meta, grid, signal) ? await read(grid) : undefined;
+	const { targets, sampling } = storyboardTimes(start, end, samples, await scan);
+	if (!early || sampling === "uniform") return { frames: await read(targets), sampling };
+	// Two targets can share a frame.
+	const unique = new Map([...early, ...await read(targets.filter(t => !known.has(t)))].map(f => [f.timestamp, f]));
+	return { frames: [...unique.values()].sort((a, b) => a.timestamp - b.timestamp), sampling };
 }
 
 class StoryboardByteLimit extends VideoError {}
@@ -126,21 +141,28 @@ export async function generateStoryboard(path: string, meta: VideoMeta, opts: St
 		!Number.isInteger(maxSheets) || maxSheets < 1 || maxSheets > 8 || !Number.isInteger(samples) || samples < 1 ||
 		samples > maxSheets * capacity || !Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > byteLimit)
 		throw new VideoError("Invalid storyboard interval, samples, sheet or byte budget");
-	const { targets, sampling } = await storyboardPlan(path, meta, opts, signal);
 	const size = tileSize(meta, "balanced");
-	const frames = await readThumbnails(path, meta, targets, end, size, signal);
-	const board = await renderSheets(frames, size, maxBytes, signal).catch(async error => {
-		if (!(error instanceof StoryboardByteLimit)) throw error;
-		// Resize packed RGB once. Keep the original PTS and redraw labels at native size.
-		const small = tileSize(meta, "economy"), bytes = small.width * small.height * 3;
-		const { stdout } = await runVideoTool("ffmpeg", ["-threads", "1", "-filter_threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24",
-			"-s", `${size.width}x${size.height}`, "-i", "pipe:0", "-s", `${small.width}x${small.height}`, "-f", "rawvideo", "pipe:1"],
-			signal, { stdin: Buffer.concat(frames.map(f => f.data)), maxBuffer: bytes * frames.length, failure: "Cannot resize storyboard" });
-		if (stdout.length !== bytes * frames.length) throw new VideoError("Incomplete storyboard resize");
-		frames.forEach((f,i) => f.data = stdout.subarray(i * bytes, (i+1) * bytes));
-		return renderSheets(frames, small, maxBytes, signal);
-	});
-	return { ...board, sampling };
+	const fail = new AbortController();
+	const stop = signal ? AbortSignal.any([signal, fail.signal]) : fail.signal;
+	try {
+		// Start the encoder first: it is ready by the time the tiles are.
+		const reading = storyboardFrames(path, meta, opts, size, stop);
+		const encoded = renderSheets(reading.then(r => r.frames), size, maxBytes, stop);
+		encoded.catch(() => {}); // A failed read is reported first.
+		const { frames, sampling } = await reading;
+		const board = await encoded.catch(async error => {
+			if (!(error instanceof StoryboardByteLimit)) throw error;
+			// Resize packed RGB once. Keep the original PTS and redraw labels at native size.
+			const small = tileSize(meta, "economy"), bytes = small.width * small.height * 3;
+			const { stdout } = await runVideoTool("ffmpeg", ["-threads", "1", "-filter_threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24",
+				"-s", `${size.width}x${size.height}`, "-i", "pipe:0", "-s", `${small.width}x${small.height}`, "-f", "rawvideo", "pipe:1"],
+				stop, { stdin: Buffer.concat(frames.map(f => f.data)), maxBuffer: bytes * frames.length, failure: "Cannot resize storyboard" });
+			if (stdout.length !== bytes * frames.length) throw new VideoError("Incomplete storyboard resize");
+			frames.forEach((f,i) => f.data = stdout.subarray(i * bytes, (i+1) * bytes));
+			return renderSheets(frames, small, maxBytes, stop);
+		});
+		return { ...board, sampling };
+	} finally { fail.abort(); }
 }
 
 function tileSize(meta: VideoMeta, layout: "balanced" | "economy") {
@@ -151,32 +173,38 @@ function tileSize(meta: VideoMeta, layout: "balanced" | "economy") {
 	return { layout, w, h, strip, width: Math.max(1, Math.round(meta.width * scale)), height: Math.max(1, Math.round(meta.height * scale)) };
 }
 
-async function renderSheets(frames: Awaited<ReturnType<typeof readThumbnails>>, size: ReturnType<typeof tileSize>, maxBytes: number, signal?: AbortSignal) {
+async function renderSheets(input: Tiles | Promise<Tiles>, size: ReturnType<typeof tileSize>, maxBytes: number, signal: AbortSignal) {
 	const { layout, w, h, strip, width: tw, height: th } = size;
 	const width = w * side, height = h * side;
+	const drawn = (async () => {
+		const frames = await input;
+		return Array.from({ length: Math.ceil(frames.length / capacity) }, (_, index) => {
+			const canvas = Buffer.alloc(width * height * 3), first = index * capacity;
+			const tiles = frames.slice(first, first + capacity).map((frame, i): Tile => {
+				const left = (i % side) * w, top = Math.floor(i / side) * h;
+				const x = left + Math.floor((w - tw) / 2), y = top + Math.floor((h - strip - th) / 2);
+				for (let row = 0; row < th; row++) {
+					frame.data.copy(canvas, ((y + row) * width + x) * 3, row * tw * 3, (row + 1) * tw * 3);
+				}
+				const tile = { id: first + i + 1, pts: frame.timestamp, timecode: timecode(frame.timestamp) };
+				label(canvas, width, left, top + h - strip, w, strip, tile);
+				return tile;
+			});
+			return { canvas, tiles };
+		});
+	})();
+	const { stdout, stderr } = await runVideoTool("ffmpeg", ["-nostdin", "-filter_threads", "1", "-f", "rawvideo",
+		"-pixel_format", "rgb24", "-video_size", `${width}x${height}`, "-threads", "1", "-i", "pipe:0",
+		"-threads", "1", ...jpegEncoder, ...packetIndex, "-f", "image2pipe", "pipe:1"],
+		signal, { stdin: drawn.then(sheets => Buffer.concat(sheets.map(s => s.canvas))), timeout: 60_000, maxBuffer: 32 * 1024 * 1024, failure: "Cannot encode storyboard" });
+	const pictures = splitPackets(stdout, stderr), sheets = await drawn;
+	if (pictures.length !== sheets.length) throw new VideoError("Incomplete storyboard");
 	let totalBytes = 0;
-	const sheets = await videoPool(Math.ceil(frames.length / capacity), 3, signal, async (index, stop) => {
-		const canvas = Buffer.alloc(width * height * 3);
-		const tiles: Tile[] = [];
-		const first = index * capacity;
-		for (const [i, frame] of frames.slice(first, first + capacity).entries()) {
-			const left = (i % side) * w, top = Math.floor(i / side) * h;
-			const x = left + Math.floor((w - tw) / 2), y = top + Math.floor((h - strip - th) / 2);
-			for (let row = 0; row < th; row++) {
-				frame.data.copy(canvas, ((y + row) * width + x) * 3, row * tw * 3, (row + 1) * tw * 3);
-			}
-			const tile = { id: first + i + 1, pts: frame.timestamp, timecode: timecode(frame.timestamp) };
-			label(canvas, width, left, top + h - strip, w, strip, tile);
-			tiles.push(tile);
-		}
-		const { stdout } = await runVideoTool("ffmpeg", ["-nostdin", "-filter_threads", "1", "-f", "rawvideo",
-			"-pixel_format", "rgb24", "-video_size", `${width}x${height}`, "-threads", "1", "-i", "pipe:0",
-			"-frames:v", "1", "-threads", "1", ...jpegEncoder, "-f", "image2pipe", "pipe:1"],
-			stop, { stdin: canvas, failure: "Cannot encode storyboard" });
-		const data = stdout.toString("base64"), bytes = data.length; // serialized media budget, like readFrames
+	const encoded = pictures.map((picture, index) => {
+		const data = picture.data.toString("base64"), bytes = data.length; // serialized media budget, like readFrames
 		totalBytes += bytes;
-		if (totalBytes > maxBytes) throw new StoryboardByteLimit("Storyboard byte budget exceeded; reduce samples");
-		return { index, data, mimeType: "image/jpeg" as const, bytes, width, height, tiles };
+		return { index, data, mimeType: "image/jpeg" as const, bytes, width, height, tiles: sheets[index].tiles };
 	});
-	return { sheets, layout, totalMoments: frames.length, totalBytes };
+	if (totalBytes > maxBytes) throw new StoryboardByteLimit("Storyboard byte budget exceeded; reduce samples");
+	return { sheets: encoded, layout, totalMoments: encoded.reduce((n, s) => n + s.tiles.length, 0), totalBytes };
 }

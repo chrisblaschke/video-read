@@ -103,6 +103,29 @@ test("dense select matches independent seeks byte for byte across VFR gaps, B-fr
   assert.deepEqual(jpeg, single);
 });
 
+test("sharing a decode between targets changes neither frames nor times", async t => {
+  const targets = [0, 0.05, 1.3, 1.95, 2, 2.04, 3.7, 9.1, 9.98, 10, 14.6, 15.21, 19.9], size = { width: 80, height: 48 };
+  for (const [name, args] of Object.entries({
+    "open.mp4": ["-c:v", "mpeg2video", "-bf", "2", "-g", "25", "-sc_threshold", "1000000000"],
+    "offset.mkv": ["-c:v", "mpeg4", "-bf", "2", "-g", "60", "-output_ts_offset", "5"],
+    "slow.mkv": ["-c:v", "mpeg4", "-bf", "2", "-g", "9", "-r", "3"],
+    "gaps.mp4": ["-c:v", "mpeg4", "-g", "50", "-vf", "select='not(between(t,2.02,9))'", "-fps_mode", "passthrough"],
+    "short.avi": ["-c:v", "mpeg4", "-g", "30"],
+    "stream.ts": ["-c:v", "mpeg2video", "-bf", "2", "-g", "40"],
+    "fields.mkv": ["-c:v", "mpeg2video", "-g", "30", "-vf", "interlace", "-flags", "+ilme+ildct"],
+  })) {
+    const path = fixture(t, name);
+    ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=160x96:r=25:d=20", ...args, path]);
+    const alone: Awaited<ReturnType<typeof readThumbnails>> = [], meta = await probeVideo(path);
+    for (const [i, time] of targets.entries()) alone.push(...await readThumbnails(path, meta, [time], targets[i+1] ?? 20, size));
+    // As if decoding were slow, so that every keyframe lookup is worth its process.
+    const seeks = name === "gaps.mp4" ? targets : [];
+    const shared = await readThumbnails(path, { ...await probeVideo(path, undefined, seeks), load: 1000 }, targets, 20, size);
+    assert.deepEqual(shared.map(f => f.timestamp), alone.map(f => f.timestamp), name);
+    shared.forEach((f, i) => assert.ok(f.data.equals(alone[i].data), `${name} ${f.timestamp}`));
+  }
+});
+
 for (const vfr of [false, true]) {
   test(`sparse ${vfr ? "VFR Matroska" : "CFR MP4"} seeks preserve dense interior half-ticks and strict starts`, async t => {
     const path = fixture(t, vfr ? "phase.mkv" : "phase.mp4");

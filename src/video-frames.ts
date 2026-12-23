@@ -2,6 +2,7 @@
 // image sequences and network protocols; they do not sandbox a native decoder.
 import { cancelled, VideoError } from "./errors.ts";
 import { cpus } from "node:os";
+import { stat } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { ffmpegTime } from "./media-audio.ts";
 
@@ -13,8 +14,13 @@ export interface VideoMeta {
 	hdr?: "hlg" | "pq";
 	interlaced: boolean;
 	constantRate: boolean;
+	load: number; // Roughly how many CPU seconds it takes to decode one second. For choosing what's fastest, never what's right.
+	landings: Landing[];
 	preroll: number; // Seconds to seek ahead of a target. Nonzero without a keyframe index; grows with the GOP.
 }
+
+// Seeking to `seek` starts decoding at the keyframe with this PTS, which is shown no later than `seek`.
+interface Landing { seek: number; key: number }
 
 export interface FrameOptions {
 	start: number; end: number; fps: number; maxEdge: number; workers?: number;
@@ -34,7 +40,7 @@ const decodeFailure = "Cannot decode video frames (requires FFmpeg 6+)";
 export { cancelled };
 
 export function runVideoTool(tool: "ffprobe" | "ffmpeg", args: string[], signal?: AbortSignal,
-	options: { stdin?: Buffer; maxBuffer?: number; failure?: string; timeout?: number; partial?: boolean; enough?: (chunk: string) => boolean } = {}) {
+	options: { stdin?: Buffer | Promise<Buffer>; maxBuffer?: number; failure?: string; timeout?: number; partial?: boolean; enough?: (chunk: string) => boolean } = {}) {
 	return new Promise<{ stdout: Buffer; stderr: Buffer }>((resolve, reject) => {
 		if (signal?.aborted) return reject(cancelled());
 		const probe = tool === "ffprobe";
@@ -60,12 +66,13 @@ export function runVideoTool(tool: "ffprobe" | "ffmpeg", args: string[], signal?
 			child.kill("SIGKILL");
 		});
 		// Early exit can close the pipe first. Report the redacted process error.
-		child.stdin?.on("error", () => {}).end(options.stdin);
+		child.stdin?.on("error", () => {});
+		Promise.resolve(options.stdin).then(data => child.stdin?.end(data), () => child.kill("SIGKILL"));
 	});
 }
 
 interface Stream {
-	index: number; codec_type: string; width: number; height: number;
+	index: number; codec_type: string; codec_name: string; width: number; height: number;
 	avg_frame_rate: string; r_frame_rate: string; field_order?: string; sample_aspect_ratio?: string; time_base: string;
 	start_pts?: number; start_time?: string; color_space?: string; color_transfer?: string;
 	disposition?: { attached_pic?: number; timed_thumbnails?: number; still_image?: number };
@@ -77,12 +84,41 @@ function ratio(value: string) {
 	return num / den;
 }
 
-export async function probeVideo(path: string, signal?: AbortSignal): Promise<VideoMeta> {
+// One packet per seek: far cheaper than decoding the same stretch twice.
+async function findLandings(path: string, stream: string, origin: number, seeks: number[], signal?: AbortSignal) {
+	const { stdout } = await runVideoTool("ffprobe", [...videoInput, "-select_streams", stream,
+		"-read_intervals", seeks.map(t => `${ffmpegTime(origin + t)}%+#1`).join(","),
+		"-show_entries", "packet=stream_index,pts,flags", "-of", "csv=p=0", "-i", path], signal);
+	const lines = stdout.toString().trim().split("\n");
+	if (lines.length !== seeks.length) return []; // Can't tell which seek failed.
+	return lines.flatMap((line, i) => {
+		const [, index, key] = /^(\d+),(-?\d+),K/.exec(line) ?? [];
+		return key === undefined ? [] : [{ index: Number(index), seek: seeks[i], key: Number(key) }];
+	});
+}
+
+// `seeks` says where the caller will read, in seconds. Looking up their keyframes meanwhile costs no extra time.
+export async function probeVideo(path: string, signal?: AbortSignal, seeks: number[] = []): Promise<VideoMeta> {
+	const info = await stat(path).catch(() => undefined);
+	const identity = info && [path, info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":");
+	const seen = probed.get(identity!);
+	if (seen && !signal?.aborted) return seen;
+	const meta = await probe(path, signal, seeks);
+	if (identity) {
+		if (probed.size >= 64) probed.clear();
+		probed.set(identity, meta);
+	}
+	return meta;
+}
+const probed = new Map<string, VideoMeta>(); // A later request often reads the same file.
+
+async function probe(path: string, signal: AbortSignal | undefined, seeks: number[]) {
+	const early = seeks.length ? findLandings(path, "v:0", 0, seeks, signal).catch(() => []) : [];
 	const { stdout } = await runVideoTool("ffprobe", [...videoInput, "-show_entries", [
-		"format=format_name,start_time,duration", "stream=index,codec_type,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,field_order,time_base,start_time,start_pts,color_space,color_transfer",
+		"format=format_name,start_time,duration,bit_rate", "stream=index,codec_type,codec_name,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,field_order,time_base,start_time,start_pts,color_space,color_transfer",
 		"stream_disposition=attached_pic,timed_thumbnails,still_image", "stream_side_data=rotation",
 	].join(":"), "-of", "json", "-i", path], signal);
-	let info: { streams: Stream[]; format: { format_name: string; start_time?: string; duration?: string } };
+	let info: { streams: Stream[]; format: { format_name: string; start_time?: string; duration?: string; bit_rate?: string } };
 	try { info = JSON.parse(stdout.toString()); }
 	catch { throw new VideoError("Invalid video metadata"); }
 	const { streams, format } = info;
@@ -108,7 +144,7 @@ export async function probeVideo(path: string, signal?: AbortSignal): Promise<Vi
 		? video.start_pts * ratio(timeBase) : Number(format.start_time ?? 0);
 	// The Matroska duration field written by FFmpeg includes the initial offset.
 	const duration = Number(format.duration) - (format.format_name.startsWith("matroska") ? origin : 0);
-	return {
+	const meta: VideoMeta = {
 		duration: Number.isFinite(duration) && duration > 0 ? duration : null,
 		width: swap ? height : displayWidth, height: swap ? displayWidth : height, normalizePixels: displayWidth !== width,
 		fps: Number.isFinite(fps) && fps > 0 ? fps : null,
@@ -118,7 +154,18 @@ export async function probeVideo(path: string, signal?: AbortSignal): Promise<Vi
 		interlaced: /^(tt|bb|tb|bt)$/.test(video.field_order ?? ""),
 		constantRate: Math.abs(ratio(video.r_frame_rate) / fps - 1) < 0.01,
 		preroll: /^mpeg(ts)?$/.test(format.format_name) ? 2.5 : 0,
+		landings: [],
+		load: (video.codec_name === "hevc" ? 1.6 : 1) * 1.4e-9 * width * height * (fps > 0 && fps < 1000 ? fps : 30) + 7e-9 * (Number(format.bit_rate) || 0),
 	};
+	// The guess was that the clock starts at zero and the first video stream is the right one.
+	if (origin === 0) addLandings(meta, (await early).filter(l => l.index === video.index));
+	return meta;
+}
+
+function addLandings(meta: VideoMeta, found: Landing[]) {
+	const { boundary } = videoClock(meta);
+	meta.landings.push(...found.filter(l => l.key <= boundary(l.seek)));
+	meta.landings.sort((a, b) => a.seek - b.seek);
 }
 
 // Bounded CPU seeks. A failure (including a budget overrun) cancels siblings;
@@ -175,7 +222,7 @@ export async function readFrames(path: string, meta: VideoMeta, opts: FrameOptio
 		// At the source's own rate take every frame. A target grid that starts between
 		// frames, or a rounded clock, can cross one frame twice and miss another.
 		const every = meta.constantRate && meta.fps && fps >= meta.fps * (1 - 1e-4) ? clock.ticks / fps : undefined;
-		return (await decodeWindow(path, meta, targets, end, opts, signal, targets.length === 1, undefined, every)).map(jpeg);
+		return (await readTargets(path, meta, targets, end, { ...opts, maxBytes: 6 * 1024 * 1024 }, signal, { strict: true, every })).map(jpeg);
 	}
 	return readSparseJpegs(path, meta, targets, end, { ...opts, maxBytes: 6 * 1024 * 1024 }, signal);
 }
@@ -192,38 +239,99 @@ export async function readSparseJpegs(path: string, meta: VideoMeta, targets: nu
 type Picture = { timestamp: number; data: Buffer };
 type Size = { width: number; height: number };
 
-// Lossless RGB for sheets. Bound each dense pass to 12 RGB frames (<4 MiB even at 320²).
+// Lossless RGB for sheets.
 export async function readThumbnails(path: string, meta: VideoMeta, targets: number[], end: number,
 	size: Size, signal?: AbortSignal) {
 	if (targets.length > 128 || !Number.isFinite(end) ||
 		targets.some((t, i) => !Number.isFinite(t) || t < 0 || t >= end || (i > 0 && t <= targets[i-1])) ||
 		![size.width, size.height].every(n => Number.isInteger(n) && n > 0 && n <= 320)) throw new VideoError("Invalid thumbnails");
-	return readTargets(path, meta, targets, end, { maxEdge: 320 }, signal, size);
+	return readTargets(path, meta, targets, end, { maxEdge: 320 }, signal, { rgb: size });
+}
+
+// Stay just before the target, or rounding can pass its keyframe. Deinterlacing also needs the frames before it.
+const seekTime = (meta: VideoMeta, target: number) => Number(ffmpegTime(Math.max(0, target - (meta.interlaced ? 0.25 : 0.002))));
+
+// Where the exact moments don't matter and decoding up to them would take seconds, use keyframes within `slack`.
+export async function nearKeyframes(path: string, meta: VideoMeta, targets: number[], slack: number, signal?: AbortSignal) {
+	const landings = await landingsFor(path, meta, targets, signal), { seconds } = videoClock(meta);
+	let work = 0;
+	for (const [i, t] of targets.entries()) {
+		const key = landings[i]?.key;
+		// Nothing comes before a video track that starts late.
+		if (key !== undefined) work += meta.load * (t - (landings[i-1]?.key === key ? targets[i-1] : seconds(key)));
+	}
+	if (work < 15) return targets;
+	const after = (await findLandings(path, String(meta.streamIndex), meta.origin, targets.map(t => Number(ffmpegTime(t + slack))), signal).catch(() => []));
+	addLandings(meta, after);
+	const keys = [...new Set([...landings, ...after].filter(l => l !== undefined).map(l => seconds(l.key)))].filter(k => k >= targets[0]);
+	const near = targets.map(t => keys.reduce((best, k) => Math.abs(k - t) < Math.abs(best - t) ? k : best, Infinity));
+	return [...new Set(targets.map((t, i) => Math.abs(near[i] - t) <= slack ? near[i] : t))].sort((a, b) => a - b);
+}
+
+// Whether each target needs its own group of pictures, so that reading more of them later costs nothing extra.
+export async function decodesApart(path: string, meta: VideoMeta, targets: number[], signal?: AbortSignal) {
+	const keys = (await landingsFor(path, meta, targets, signal)).map(l => l?.key);
+	return !meta.preroll && keys.every((key, i) => !i || (key !== undefined && key !== keys[i-1]));
+}
+
+async function landingsFor(path: string, meta: VideoMeta, targets: number[], signal?: AbortSignal) {
+	const { boundary } = videoClock(meta);
+	// The latest keyframe known before the target, if a seek close enough to it, or past it, has been looked up.
+	const find = (t: number) => {
+		const landing = meta.landings.findLast(l => l.key <= boundary(meta.interlaced ? Math.max(0, t - 0.25) : t));
+		// Of several seeks there, the first may need no seek at all.
+		return landing && landing.seek > t - 2.5 ? meta.landings.find(l => l.key === landing.key) : undefined;
+	};
+	// Without an index a seek can land anywhere. For little decoding, starting the process costs more than it saves.
+	const seconds = Math.min(targets.at(-1)! - targets[0], 5 * targets.length);
+	const missing = meta.preroll || seconds * meta.load < 0.4 ? [] : targets.filter(t => !find(t));
+	if (missing.length) await findLandings(path, String(meta.streamIndex), meta.origin, missing.map(t => seekTime(meta, t)), signal).then(found => addLandings(meta, found), error => {
+		if (signal?.aborted) throw error;
+	});
+	return targets.map(find);
 }
 
 async function readTargets(path: string, meta: VideoMeta, targets: number[], end: number,
-	opts: Display & { maxBytes?: number; horizon?: number }, signal?: AbortSignal, rgb?: Size) {
-	const { workers = videoWorkers, horizon = 60 } = opts;
+	opts: Display & { maxBytes?: number; horizon?: number }, signal?: AbortSignal, { rgb, strict, every }: { rgb?: Size; strict?: boolean; every?: number } = {}) {
+	const { horizon = 60 } = opts;
+	// Every 4K decoder can hold 400 MB.
+	const workers = Math.min(opts.workers ?? videoWorkers, Math.max(2, Math.floor(6e7 / (meta.width * meta.height))));
 	let maxBytes = opts.maxBytes ?? Infinity;
-	const runs: number[][] = [];
-	for (const t of targets) {
-		const run = runs.at(-1);
-		if (run && run.length < (rgb ? 12 : 3) && t - run.at(-1)! <= Math.min(1.5, horizon)) run.push(t);
-		else runs.push([t]);
+	if (!targets.length) return [];
+	const landings = await landingsFor(path, meta, targets, signal), { seconds } = videoClock(meta);
+	// Decode each group of pictures once, up to its last target.
+	const runs: { targets: number[]; landing?: Landing; cost: number }[] = [];
+	for (const [i, t] of targets.entries()) {
+		const run = runs.at(-1), landing = landings[i], gap = run ? t - run.targets.at(-1)! : Infinity;
+		const known = landing ? landing.key === run?.landing?.key : strict && !run?.landing;
+		// Starting a process costs about 0.05 CPU seconds. Read on past a keyframe where that is cheaper.
+		if (run && (every || known || (run.cost + gap) * meta.load < 0.25 && gap <= horizon && (run.landing || strict || gap <= 1.5 && run.targets.length < 12))) {
+			run.targets.push(t);
+			run.cost += gap;
+		} else runs.push({ targets: [t], landing, cost: landing ? t - seconds(landing.key) : 5 });
 	}
-	const parallel = runs.length === targets.length || workers > videoWorkers ? workers : Math.min(workers, 6);
+	const share = cpus().length * (opts.workers ?? videoWorkers) / videoWorkers / Math.min(workers, runs.length);
+	// Longest first, so that no worker is left alone with it at the end.
+	const order = [...runs.keys()].sort((a, b) => runs[b].cost - runs[a].cost);
+	const results: Picture[][] = [];
 	let failure: unknown;
-	const results = await videoPool(runs.length, parallel, signal, async (i, stop) => {
-		const run = runs[i], until = Math.min(runs[i+1]?.[0] ?? end, run.at(-1)! + horizon);
-		const frames = await decodeWindow(path, meta, run, until, opts, stop, true, rgb).catch(error => {
-			// Leave out a damaged stretch. Callers report the times they did get.
-			if (stop.aborted || error.message !== decodeFailure) throw error;
+	await videoPool(runs.length, workers, signal, async (n, stop) => {
+		const i = order[n], run = runs[i].targets, landing = runs[i].landing, until = Math.min(runs[i+1]?.targets[0] ?? end, run.at(-1)! + horizon);
+		const work = runs[i].cost * meta.load, threads = Math.round(Math.min(16, Math.max(2, share), Math.max(runs.length > 1 ? 2 : 8, work / 0.05)));
+		const decode = (targets: number[], until: number) => decodeWindow(path, meta, targets, until, opts, stop, { horizon, rgb, every, threads, landing: targets === run ? landing : undefined, lead: strict ? 2 : 0.25 });
+		// Around damage, seek to each target so that only the damaged ones are lost. Callers report the times they did get.
+		const damaged = (error: Error): Picture[] => {
+			if (strict || stop.aborted || error.message !== decodeFailure) throw error;
 			failure = error;
 			return [];
+		};
+		const frames = results[i] = await decode(run, until).catch(async error => {
+			const saved = damaged(error);
+			for (const [j, t] of run.length > 1 ? run.entries() : []) saved.push(...await decode([t], run[j+1] ?? until).catch(damaged));
+			return saved;
 		});
 		for (const frame of frames) maxBytes -= 4 * Math.ceil(frame.data.length / 3);
 		if (maxBytes < 0) throw new VideoError("Video frames too large. Reduce fps or maxEdge.");
-		return frames;
 	});
 	const pictures = results.flat();
 	if (failure && !pictures.length) throw failure;
@@ -241,7 +349,7 @@ export async function readKeyframes(path: string, meta: VideoMeta, targets: numb
 			if (stop.aborted || error.message !== decodeFailure) throw error;
 			return next();
 		});
-		return damaged(decodeWindow(path, meta, run, until, opts, stop, true, undefined, undefined, true),
+		return damaged(decodeWindow(path, meta, run, until, opts, stop, { keys: true }),
 			() => damaged(readTargets(path, meta, run, until, { ...opts, workers: 1 }, stop), () => []));
 	});
 	return results.flat().map(jpeg);
@@ -299,8 +407,24 @@ export async function heldSince(path: string, meta: VideoMeta, start: number, si
 	return earlier.length ? seconds(earlier.reduce((a,b) => Math.max(a,b))) : undefined;
 }
 
+// With logs disabled, fd 2 is a packet index. Use sizes, not JPEG marker scans.
+export const packetIndex = ["-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "{pts} {tb} {size}"];
+export function splitPackets(stdout: Buffer, stderr: Buffer, rawSize?: number) {
+	let offset = 0;
+	const packets = stderr.toString().split("\n").filter(Boolean).map(line => {
+		const [stamp, base, bytes] = line.split(" "), pts = Number(stamp), size = Number(bytes), from = offset;
+		offset += size;
+		if (!Number.isSafeInteger(pts) || !Number.isSafeInteger(size) || size < 3 || offset > stdout.length) throw new VideoError("Invalid video packet index");
+		const data = stdout.subarray(from, offset);
+		if (rawSize ? size !== rawSize : size < 4 || data.readUInt16BE(0) !== 0xffd8 || data.readUInt16BE(size - 2) !== 0xffd9) throw new VideoError("Invalid video frame");
+		return { pts, base, data };
+	});
+	if (offset !== stdout.length) throw new VideoError("Incomplete video packet index");
+	return packets;
+}
+
 async function decodeWindow(path: string, meta: VideoMeta, targets: number[], end: number,
-	{ maxEdge, crop }: Display, signal: AbortSignal | undefined, exact: boolean, rgb?: Size, every?: number, keys = false): Promise<Picture[]> {
+	{ maxEdge, crop }: Display, signal: AbortSignal | undefined, { rgb, every, horizon = Infinity, landing, lead = 0.25, threads = 2, keys = false }: { rgb?: Size; every?: number; horizon?: number; landing?: Landing; lead?: number; threads?: number; keys?: boolean }): Promise<Picture[]> {
 	const start = targets[0];
 	const { x, y, width, height } = crop ?? { x: 0, y: 0, width: meta.width, height: meta.height };
 	const { boundary, seconds } = videoClock(meta);
@@ -308,10 +432,10 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 	// A frame satisfies every target it crosses, even if a VFR gap spans
 	// several. Select it just once. Never synthesize or retime frames with fps.
 	const crossings: string[] = [];
-	for (const t of targets) {
+	for (const [i, t] of targets.entries()) {
 		const target = boundary(t);
 		if (target >= stop) break;
-		crossings.push(`gte(pts,${target})*if(isnan(prev_selected_pts),1,lt(prev_selected_pts,${target}))`);
+		crossings.push(`${targets[i+1] - t > horizon ? `lt(pts,${boundary(t + horizon)})*` : ""}gte(pts,${target})*if(isnan(prev_selected_pts),1,lt(prev_selected_pts,${target}))`);
 	}
 	if (!crossings.length) return [];
 	const pick = every === undefined ? crossings.join("+")
@@ -334,8 +458,8 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 	];
 	// Input-side seek and duration bound the decode even when select emits
 	// nothing. Keep preroll and a reorder margin outside the strict PTS gate.
-	for (let preroll = Math.max(exact ? 0.25 : 2, meta.preroll);; preroll *= 4) {
-		const seek = Math.max(0, start - preroll);
+	for (let preroll = Math.max(lead, meta.preroll);; preroll *= 4) {
+		const seek = landing?.seek ?? Math.max(0, start - preroll);
 		// Without an index a seek can land inside a GOP, and the decoder then drops
 		// everything up to the next keyframe. Also select the first decoded frame: only
 		// one at or before the target proves that nothing is missing.
@@ -349,39 +473,28 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 
 	async function decodeRun(last: number, seek: number, filters: string[], count: number) {
 		const decode = (extra: string[]) => runVideoTool("ffmpeg", [
-			"-nostdin", "-xerror", ...extra, "-copyts", "-reinit_filter", "0", "-filter_threads", exact ? "1" : "2", ...videoInput,
-			// One dense window decodes alone; sparse runs already share the CPU. 8K frames are 100 MB each.
-			...(exact || meta.width * meta.height > 9e6 ? [] : ["-threads", "8"]),
+			"-nostdin", "-xerror", ...extra, "-copyts", "-reinit_filter", "0", "-filter_threads", threads > 2 ? "2" : "1", ...videoInput,
+			// 8K frames are 100 MB each.
+			...(meta.width * meta.height > 9e6 ? [] : ["-threads", String(threads)]),
 			// Not -discard: dropping packets before the decoder shifts keyframe times when there are B-frames.
-			...(keys ? ["-skip_frame", "nokey"] : []), ...(seek ? ["-ss", ffmpegTime(seek)] : []), "-t", ffmpegTime(end - seek + 1), "-i", path,
+			...(keys ? ["-skip_frame", "nokey"] : []), ...(seek ? ["-ss", ffmpegTime(seek)] : []),
+			// A known landing can lie before the seek time. Keep the frames in between.
+			...(landing ? ["-noaccurate_seek"] : []), "-t", ffmpegTime(end - (landing ? Math.min(seek, seconds(landing.key)) : seek) + 1), "-i", path,
 			"-map", `0:${meta.streamIndex}`, "-vf", filters.join(","), "-frames:v", String(count),
 			"-fps_mode", "passthrough", "-enc_time_base", meta.timeBase, "-threads", "1",
 			...(rgb ? ["-c:v", "rawvideo", "-pix_fmt", "rgb24"] : jpegEncoder),
-			// With logs disabled, fd 2 is a packet index. Use sizes, not JPEG marker scans.
-			"-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "{pts} {tb} {size}", "-f", rgb ? "rawvideo" : "image2pipe", "pipe:1",
-		], signal, keys ? { maxBuffer: 64 * 1024 * 1024 } : {});
+			...packetIndex, "-f", rgb ? "rawvideo" : "image2pipe", "pipe:1",
+		], signal, keys || rgb ? { maxBuffer: 64 * 1024 * 1024 } : {});
 		// A cut-off recording ends in a partial packet. Drop it and retry, still failing on
 		// decoder errors: concealed damage and encrypted video look like real pictures.
 		const { stdout, stderr } = await decode([]).catch(error => {
 			if (signal?.aborted || error.message !== decodeFailure) throw error;
 			return decode(["-fflags", "+discardcorrupt"]);
 		});
-		const frames: (Picture & { pts: number })[] = [];
-		let offset = 0;
-		for (const line of stderr.toString().split("\n")) {
-			if (!line) continue;
-			const [stamp, base, bytes] = line.split(" ");
-			const pts = Number(stamp), size = Number(bytes);
-			if (base !== meta.timeBase || !Number.isSafeInteger(pts) || pts <= last || pts >= stop ||
-				!Number.isSafeInteger(size) || size < (rgb ? 3 : 4) || offset + size > stdout.length) throw new VideoError("Invalid video packet index");
-			if (rgb ? size !== rgb.width * rgb.height * 3 : stdout.readUInt16BE(offset) !== 0xffd8 || stdout.readUInt16BE(offset + size - 2) !== 0xffd9) {
-				throw new VideoError("Invalid video frame");
-			}
-			frames.push({ pts, timestamp: seconds(pts), data: stdout.subarray(offset, offset + size) });
+		return splitPackets(stdout, stderr, rgb && rgb.width * rgb.height * 3).map(({ pts, base, data }) => {
+			if (base !== meta.timeBase || pts <= last || pts >= stop) throw new VideoError("Invalid video packet index");
 			last = pts;
-			offset += size;
-		}
-		if (offset !== stdout.length) throw new VideoError("Incomplete video packet index");
-		return frames;
+			return { pts, timestamp: seconds(pts), data };
+		});
 	}
 }
