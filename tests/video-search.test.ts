@@ -298,9 +298,10 @@ test("CUDA transcribes with venv libraries and falls back to whisper-cli on runt
 	mock("bin/python", `
 	if (!process.env.LD_LIBRARY_PATH.startsWith(${JSON.stringify(lib)})) process.exit(2);
 	if (process.env.OPENBLAS_NUM_THREADS !== "1") process.exit(2);
-	if (process.argv.length === 5) process.exit(0);
 	if (process.env.FAIL_CUDA) process.exit(1);
-	if (!process.argv[6].endsWith("/01-good")) process.exit(3);
+	if (!process.argv[5].endsWith("/01-good")) process.exit(3);
+	fs.writeSync(1, "ready\\n");
+	if (!fs.existsSync(fs.readFileSync(0, "utf8").trim())) process.exit(4);
 	fs.appendFileSync(process.env.HOME+"/runs", "1");
 	console.log(JSON.stringify([[0.2, 0.4, " After"], [0.4, 0.8, " twenty"], [0.8, 0.9, "-five"], [1.5, 1.6, " cuda"], [1.6, 2, " signals"]]));`);
 	const ok = await searchVideoSpeech({ file, query: "cuda" });
@@ -319,6 +320,10 @@ test("CUDA transcribes with venv libraries and falls back to whisper-cli on runt
 	const fallback = await searchVideoSpeech({ file, start: 1, end: 3, stream: 1, query: "brown fox" });
 	assert.equal(fallback.backend, "whisper-cli");
 	assert.equal(fallback.hits.length, 1);
+	// Python waits for the audio while FFmpeg writes it, so a failed decode has to stop it.
+	delete process.env.FAIL_CUDA;
+	await assert.rejects(searchVideoSpeech({ file, query: "cuda", stream: 12 }), /^Error: Audio stream decode failed$/);
+	assert.equal(readFileSync(join(dir, "runs"), "utf8"), "1");
 });
 
 test("faster-whisper is found in uv, pipx and ~/.venvs environments, skipping broken ones", { skip: process.platform !== "linux" }, async t => {
@@ -329,7 +334,7 @@ test("faster-whisper is found in uv, pipx and ~/.venvs environments, skipping br
 	const names = ["UV_TOOL_DIR", "XDG_DATA_HOME", "VIRTUAL_ENV", "CONDA_PREFIX"], old = names.map(name => process.env[name]);
 	names.forEach(name => delete process.env[name]);
 	t.after(() => names.forEach((name, i) => { if (old[i] !== undefined) process.env[name] = old[i]; }));
-	for (const [env, body] of [[".venvs/old", "process.exit(1);"], [".local/share/uv/tools/any-name", "console.log(JSON.stringify([[0, 1, ' found']]));"]]) {
+	for (const [env, body] of [[".venvs/old", "process.exit(1);"], [".local/share/uv/tools/any-name", "fs.writeSync(1, 'ready\\n'); fs.readFileSync(0); console.log(JSON.stringify([[0, 1, ' found']]));"]]) {
 		mkdirSync(join(dir, env, "lib/python3.12/site-packages/faster_whisper"), { recursive: true });
 		writeFileSync(join(dir, env, "lib/python3.12/site-packages/faster_whisper/__init__.py"), "");
 		mkdirSync(join(dir, env, "bin"));
