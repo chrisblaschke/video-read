@@ -928,9 +928,11 @@ def detect(image, side):
         inside = np.zeros((y1 - y0, x1 - x0), np.uint8)
         cv2.fillPoly(inside, [(q - (x0, y0)).astype(np.int32)], 1)
         if cv2.mean(heat[y0:y1, x0:x1], inside)[0] < 0.5: continue
-        grow = 1.6 * a * b / (a + b)
-        center, (a, b), angle = cv2.minAreaRect(np.trunc(q))
-        q = np.round(cv2.boxPoints((center, (a + grow, b + grow), angle)) * (w / W, h / H)).clip(0, (w - 1, h - 1)).astype(np.float32)
+        # Grow by rolling a circle around whole-pixel corners. A plain larger rectangle is a pixel off, which reads worse.
+        turn = np.radians(rect[2]) + np.arange(32) * np.pi / 16
+        ring = 0.8 * a * b / (a + b) * np.stack([np.cos(turn), np.sin(turn)], 1)
+        grown = np.round(np.trunc(q)[:, None] + ring).reshape(-1, 2).astype(np.float32)
+        q = np.round(cv2.boxPoints(cv2.minAreaRect(grown)) * (w / W, h / H)).clip(0, (w - 1, h - 1)).astype(np.float32)
         across, down = q.sum(1), q[:, 1] - q[:, 0]
         boxes.append(q[[across.argmin(), down.argmin(), across.argmax(), down.argmax()]])
     return boxes
