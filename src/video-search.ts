@@ -1,7 +1,7 @@
 // Discovery leads only. The caller authorizes a local file. Never pass its path to
 // an inference engine: the only inputs to OCR/ASR are decoded JPEGs or PCM.
 import { aborted, throwIfAborted, VideoError } from "./errors.ts";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	accessSync, closeSync, constants, existsSync, fstatSync, globSync, lstatSync, mkdirSync, mkdtempSync, openSync,
@@ -9,8 +9,9 @@ import {
 } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { ffmpegTime } from "./media-audio.ts";
-import { probeVideo, readKeyframes, readSparseJpegs, videoPool, type VideoMeta } from "./video-frames.ts";
+import { probeVideo, readKeyframes, readSparseJpegs, videoPool, videoWorkers, type VideoMeta } from "./video-frames.ts";
 import { packetScan, pickDistinct } from "./video-events.ts";
 
 interface Search {
@@ -743,21 +744,18 @@ function nearest(keys: number[], t: number, within: number) {
 	return Math.abs(key - t) < within ? key : t;
 }
 
-async function readTargets(path: string, meta: VideoMeta, times: number[], keys: number[], end: number, signal?: AbortSignal) {
-	const known = new Set(keys), { width, height } = meta;
-	const size = { maxEdge: Math.max(1, Math.min(1280, Math.floor(720 * Math.max(width, height) / height))) };
-	const [fast, sought] = await Promise.all([
+type Frame = Awaited<ReturnType<typeof readSparseJpegs>>[number];
+const frameEdge = ({ width, height }: VideoMeta) => Math.max(1, Math.min(1280, Math.floor(720 * Math.max(width, height) / height)));
+function readTargets(path: string, meta: VideoMeta, times: number[], keys: number[], end: number, signal?: AbortSignal): Promise<Frame[]>[] {
+	const known = new Set(keys), size = { maxEdge: frameEdge(meta) };
+	return [
 		readKeyframes(path, meta, times.filter(t => known.has(t)), keys.length, end, size, signal),
 		readSparseJpegs(path, meta, times.filter(t => !known.has(t)), end, { ...size, horizon: 2 }, signal),
-	]);
-	return fast.concat(sought).sort((a, b) => a.timestamp - b.timestamp);
+	];
 }
 
-async function extract(opts: Search & { meta?: VideoMeta }, count: number) {
-	const file = resolve(opts.file);
-	const { signal, start = 0 } = opts;
-	const meta = opts.meta ?? await probeVideo(file, signal);
-	const end = Math.min(opts.end ?? Infinity, meta.duration ?? Infinity);
+async function extract(opts: Search & { meta: VideoMeta; end: number }, count: number) {
+	const { signal, start = 0, end, meta } = opts, file = resolve(opts.file);
 	if (!Number.isFinite(end) || end - start > 86400) throw new VideoError("Set an OCR search interval of at most 24 hours");
 	if (end <= start) return [];
 	const { timeline, keys } = end - start >= 24 && count >= 3 ? await packetScan(file, meta, { start, end }, signal).catch(() => {
@@ -809,8 +807,8 @@ function textHits(cards: Card[], query: string, limit: number) {
 }
 
 // Line backends read one base64 JPEG and print one JSON array of strings per line.
-interface Ocr { backend: string; version: unknown; bin: string; args: string[]; shards: number; lines: boolean; warm?: boolean; startMs?: number; env?: NodeJS.ProcessEnv }
-async function recognize({ bin, args, shards, lines, warm: prime, env }: Ocr, frames: { jpeg: string }[], signal?: AbortSignal) {
+interface Ocr { backend: string; version: unknown; bin: string; args: string[]; shards: number; lines: boolean; warm?: boolean; env?: NodeJS.ProcessEnv }
+async function recognize({ bin, args, shards, lines, warm: prime }: Ocr, frames: Frame[], signal?: AbortSignal) {
 	if (!frames.length) return [];
 	const dir = lines ? undefined : mkdtempSync(join(directory(), "ocr-"));
 	try {
@@ -822,7 +820,7 @@ async function recognize({ bin, args, shards, lines, warm: prime, env }: Ocr, fr
 				writeFileSync(path, jpeg, "base64");
 				return path;
 			}).join("\n") + "\n";
-			const out = await run(bin, args, "OCR", stop, 90_000, { input, env });
+			const out = await run(bin, args, "OCR", stop, 90_000, { input });
 			// Form feeds separate pages, including blank first/last pages. Never trim them.
 			const texts: string[] = lines ? (out.trim() ? out.trim().split("\n").map(line => JSON.parse(line).join(" ")) : []) : out.split("\f");
 			if (texts.length !== chunk.length) throw new VideoError("Incomplete OCR index");
@@ -832,32 +830,188 @@ async function recognize({ bin, args, shards, lines, warm: prime, env }: Ocr, fr
 		const warm = prime ? await batch(0, 1, signal) : [];
 		const n = Math.min(shards, frames.length - warm.length);
 		const edge = (i: number) => warm.length + Math.floor(i * (frames.length - warm.length) / n);
-		const chunks = await videoPool(n, 5, signal, (i, stop) => batch(edge(i), edge(i+1), stop), 90_000);
+		const chunks = await videoPool(n, videoWorkers, signal, (i, stop) => batch(edge(i), edge(i+1), stop), 90_000);
 		return warm.concat(...chunks);
 	} finally { if (dir) rmSync(dir, { recursive: true, force: true }); }
+}
+
+// One process for a whole search, fed while it loads: that takes longer than reading 64 frames.
+// It first prints its device. The signal must end it.
+function openRapid({ bin, args, env }: Ocr, meta: VideoMeta, signal: AbortSignal) {
+	const scale = Math.min(1, frameEdge(meta) / Math.max(meta.width, meta.height));
+	const proc = spawn(bin, [...args, ...[meta.width, meta.height].map(n => String(Math.round(n * scale)))],
+		{ signal, timeout: 90_000, killSignal: "SIGKILL", stdio: ["pipe", "pipe", "ignore"], env: { ...process.env, ...env } });
+	proc.on("error", () => {});
+	proc.stdin.on("error", () => {}); // Reading reports the failure.
+	const lines = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
+	async function next() {
+		const { value, done } = await lines.next();
+		if (done) throw new VideoError("OCR failed");
+		return value;
+	}
+	const device = next();
+	device.catch(() => {});
+	return { device, close: () => proc.kill("SIGKILL"), read(frames: Frame[]) {
+		for (const { jpeg } of frames) proc.stdin.write(jpeg + "\n");
+		return Promise.all(frames.map(async () => (JSON.parse(await next()) as string[]).join(" ")));
+	} };
 }
 
 // Optional PP-OCR through RapidOCR. It reads text over video that Tesseract
 // misses, plus accented Latin, Chinese and Japanese, but dense screens need a GPU.
 const rapidSource = `
-import base64, ctypes, json, sys
-import cv2, numpy as np, onnxruntime
-from rapidocr import RapidOCR
-# ONNX Runtime lists CUDA even without a GPU, then reports the failure on stdout.
-cuda = 'CUDAExecutionProvider' in onnxruntime.get_available_providers()
+import base64, ctypes, importlib.util, json, math, os, queue, sys, threading
+from concurrent.futures import ThreadPoolExecutor
+import cv2, numpy as np, onnxruntime as ort
+
+cuda = 'CUDAExecutionProvider' in ort.get_available_providers()
 try:
     ctypes.CDLL('libcudnn.so.9')
-    count = ctypes.c_int()
-    if ctypes.CDLL('libcuda.so.1').cuInit(0) or ctypes.CDLL('libcuda.so.1').cuDeviceGetCount(ctypes.byref(count)) or not count.value: cuda = False
+    driver, count = ctypes.CDLL('libcuda.so.1'), ctypes.c_int()
+    if driver.cuInit(0) or driver.cuDeviceGetCount(ctypes.byref(count)) or not count.value: cuda = False
 except OSError: cuda = False
+print('cuda' if cuda else 'cpu', flush=True)
 cv2.setNumThreads(1)
-engine = RapidOCR(params={'Global.use_cls': False, 'Global.log_level': 'critical', 'Rec.rec_batch_num': 16,
-    'Det.limit_type': 'max', 'Det.limit_side_len': 1280 if cuda else 960,
-    'EngineConfig.onnxruntime.use_cuda': cuda, 'EngineConfig.onnxruntime.intra_op_num_threads': 1 if cuda else 4})
-if sys.argv[1:] == ['check']: sys.exit(print('cuda' if cuda else 'cpu'))
-for line in sys.stdin:
-    result = engine(cv2.imdecode(np.frombuffer(base64.b64decode(line), np.uint8), cv2.IMREAD_COLOR))
-    print(json.dumps(list(result.txts or [])))
+models = importlib.util.find_spec('rapidocr').submodule_search_locations[0] + '/models/PP-OCRv6_'
+if not os.path.exists(models + 'det_small.onnx'): # Another release of RapidOCR: use its own pipeline, one frame at a time.
+    from rapidocr import RapidOCR
+    engine = RapidOCR(params={'Global.use_cls': False, 'Global.log_level': 'critical', 'Rec.rec_batch_num': 16,
+        'Det.limit_type': 'max', 'Det.limit_side_len': 1280 if cuda else 960,
+        'EngineConfig.onnxruntime.use_cuda': cuda, 'EngineConfig.onnxruntime.intra_op_num_threads': 1 if cuda else 4})
+    for line in sys.stdin:
+        result = engine(cv2.imdecode(np.frombuffer(base64.b64decode(line), np.uint8), cv2.IMREAD_COLOR))
+        print(json.dumps(list(result.txts or [])), flush=True)
+    sys.exit()
+sides = [1280, 800] if cuda else [960]
+
+def load(path, extra=b''):
+    options = ort.SessionOptions()
+    options.log_severity_level, options.intra_op_num_threads = 4, 1 if cuda else 4
+    # An exhaustive kernel search per input shape costs more than it saves here.
+    providers = [('CUDAExecutionProvider', {'cudnn_conv_algo_search': 'HEURISTIC'})] if cuda else []
+    with open(path, 'rb') as f: return ort.InferenceSession(f.read() + extra, options, providers=providers + ['CPUExecutionProvider'])
+
+# Each character has 18,710 scores. Pick the best one on the GPU instead of copying them all: protobuf
+# messages merge when concatenated, so these bytes add ArgMax and ReduceMax nodes to the model.
+def field(key, value):
+    def varint(n): return bytes([n]) if n < 128 else bytes([n & 127 | 128]) + varint(n >> 7)
+    return varint(key << 3 | 2) + varint(len(value)) + value if isinstance(value, bytes) else varint(key << 3) + varint(value)
+def reduce(op, name, axis, kind):
+    keep = field(5, field(1, b'keepdims') + field(3, 0) + field(20, 2))
+    return field(1, field(1, b'fetch_name_0') + field(2, name) + field(4, op) + field(5, axis) + keep) + field(12, field(1, name) + field(2, field(1, field(1, kind))))
+best = field(7, reduce(b'ArgMax', b'best', field(1, b'axis') + field(3, 2) + field(20, 2), 7) + reduce(b'ReduceMax', b'prob', field(1, b'axes') + field(8, 2) + field(20, 7), 1))
+
+def tensor(images, width, height):
+    out = np.zeros((len(images), 3, height, width), np.float32)
+    for planes, image in zip(out, images):
+        for c in range(3): np.subtract(cv2.extractChannel(image, c) * np.float32(1 / 127.5), 1, out=planes[c, :, :image.shape[1]])
+    return out
+
+def fit(width, height, side): # The model takes multiples of 32.
+    return [max(32, round(int(n * min(1, side / max(width, height))) / 32) * 32) for n in (width, height)]
+
+# PP-OCR's own steps with its settings: threshold, box, score, grow. Returns corners, clockwise from the top left.
+def detect(image, side):
+    h, w = image.shape[:2]
+    W, H = fit(w, h, side)
+    heat = detector.run(None, {'x': tensor([cv2.resize(image, (W, H))], W, H)})[0][0, 0]
+    mask = cv2.dilate((heat > 0.3).astype(np.uint8), np.ones((2, 2), np.uint8))
+    boxes = []
+    for contour in cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0][:1000]:
+        rect = cv2.minAreaRect(contour)
+        a, b = rect[1]
+        if min(a, b) < 3: continue
+        q = cv2.boxPoints(rect)
+        x0, y0 = np.maximum(np.floor(q.min(0)), 0).astype(int)
+        x1, y1 = np.minimum(np.ceil(q.max(0)), (W - 1, H - 1)).astype(int) + 1
+        inside = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.fillPoly(inside, [(q - (x0, y0)).astype(np.int32)], 1)
+        if cv2.mean(heat[y0:y1, x0:x1], inside)[0] < 0.5: continue
+        grow = 1.6 * a * b / (a + b)
+        center, (a, b), angle = cv2.minAreaRect(np.trunc(q))
+        q = np.round(cv2.boxPoints((center, (a + grow, b + grow), angle)) * (w / W, h / H)).clip(0, (w - 1, h - 1)).astype(np.float32)
+        across, down = q.sum(1), q[:, 1] - q[:, 0]
+        boxes.append(q[[across.argmin(), down.argmin(), across.argmax(), down.argmax()]])
+    return boxes
+
+# A small label alone on a big plain area shows up only at a coarser scale. Add what the finer one missed.
+def both(image):
+    fine, bounds = detect(image, sides[0]), lambda q: (*q.min(0), *q.max(0))
+    known = [bounds(q) for q in fine]
+    for q in detect(image, sides[1]) if len(sides) > 1 else []:
+        l, t, r, b = bounds(q)
+        covered = sum(max(0, min(r, R) - max(l, L)) * max(0, min(b, B) - max(t, T)) for L, T, R, B in known if B - T < 2 * (b - t))
+        if covered < 0.3 * (r - l) * (b - t): fine.append(q)
+    return fine
+
+def find(line): # (corners, crop) of each piece of text, in reading order
+    image, boxes = cv2.imdecode(np.frombuffer(base64.b64decode(line), np.uint8), cv2.IMREAD_COLOR), []
+    for q in both(image):
+        w, h = (int(max(np.linalg.norm(q[0] - q[i]), np.linalg.norm(q[2] - q[j]))) for i, j in ((1, 3), (3, 1)))
+        if w <= 3 or h <= 3: continue
+        (l, t), (r, b) = q[0].astype(int), q[2].astype(int)
+        if (q == ((l, t), (r, t), (r, b), (l, b))).all(): crop = image[t:b, l:r]
+        else: crop = cv2.warpPerspective(image, cv2.getPerspectiveTransform(q, np.float32([[0, 0], [w, 0], [w, h], [0, h]])), (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+        boxes.append((q, np.rot90(crop) if h >= 1.5 * w else crop))
+    boxes.sort(key=lambda box: box[0][0, 1])
+    row, rows = 0, []
+    for i, (q, _) in enumerate(boxes):
+        row += i > 0 and q[0, 1] - boxes[i - 1][0][0, 1] >= 10
+        rows.append((row, q[0, 0]))
+    return image, [boxes[i] for i in sorted(range(len(boxes)), key=rows.__getitem__)]
+
+def read(crops):
+    texts, ratios = [''] * len(crops), [c.shape[1] / c.shape[0] for c in crops]
+    order = np.argsort(ratios, kind='stable')
+    for k in range(0, len(order), 32):
+        part = order[k:k + 32]
+        width = max(160, math.ceil(48 * ratios[part[-1]] / 32) * 32)
+        x = tensor([cv2.resize(crops[i], (math.ceil(48 * ratios[i]), 48)) for i in part], width, 48)
+        best, prob = reader.run(['best', 'prob'], {'x': x})
+        keep = best != 0
+        keep[:, 1:] &= best[:, 1:] != best[:, :-1]
+        for i, b, p, kept in zip(part, best, prob, keep):
+            if kept.any() and p[kept].mean() >= 0.5: texts[i] = ''.join(characters[c] for c in b[kept])
+    return texts
+
+pool, found = ThreadPoolExecutor(4), queue.Queue()
+warm = pool.submit(lambda: (s := load(models + 'rec_small.onnx', best), s.run(['best'], {'x': np.zeros((16, 3, 48, 320), np.float32)}))[0])
+detector = load(models + 'det_small.onnx')
+W, H = fit(int(sys.argv[1]), int(sys.argv[2]), sides[0])
+detector.run(None, {'x': np.zeros((1, 3, H, W), np.float32)}) # The first run of each shape is slow.
+def feed():
+    for line in sys.stdin: found.put(pool.submit(find, line))
+    found.put(None)
+threading.Thread(target=feed, daemon=True).start()
+reader = warm.result()
+characters = ['', *reader.get_modelmeta().custom_metadata_map['character'].splitlines(), ' ']
+
+# Text that sits still doesn't need reading again.
+def still(a, b): return cv2.blur(cv2.absdiff(a, b), (4, 4)).max() < 10
+previous, last = None, False
+while not last:
+    batch, lines = [found.get()], 0
+    if batch[0] is None: break
+    batch[0] = batch[0].result(); lines = len(batch[0][1])
+    while lines < 32 and not found.empty():
+        if found.queue[0] is None: break
+        if not found.queue[0].done(): break
+        batch.append(found.get().result()); lines += len(batch[-1][1])
+    todo, frames = [], []
+    for image, boxes in batch:
+        cells = []
+        for q, crop in boxes:
+            cell = None
+            if previous and previous[0].shape == image.shape:
+                (l, t), (r, m) = q.min(0).astype(int), q.max(0).astype(int)
+                cell = next((c for p, c in previous[1] if abs(p - q).max() <= 2), None)
+                if cell and not still(image[t:m, l:r], previous[0][t:m, l:r]): cell = None
+            if cell is None: todo.append((cell := [''], crop))
+            cells.append((q, cell))
+        previous = image, cells
+        frames.append(cells)
+    for (cell, _), text in zip(todo, read([crop for _, crop in todo])): cell[0] = text
+    for cells in frames: print(json.dumps([c[0] for _, c in cells if c[0].strip()]), flush=True)
 `;
 const rapidHash = createHash("sha256").update(rapidSource).digest("hex").slice(0, 16);
 
@@ -871,24 +1025,22 @@ async function ocrBackends(query: string, signal?: AbortSignal) {
 	}
 	const out: Ocr[] = [], bin = executable("tesseract"), pin = process.env.VIDEO_READ_OCR_PYTHON;
 	const python = process.platform === "linux" || pin ? pythons("rapidocr", pin).find(path => pin || path !== executable("python3")) : undefined;
-	if (python) out.push({ backend: "rapidocr", version: rapidHash, bin: python, args: ["-I", "-c", rapidSource], shards: 3, lines: true, startMs: 2000,
+	if (python) out.push({ backend: "rapidocr", version: rapidHash, bin: python, args: ["-I", "-c", rapidSource], shards: 1, lines: true,
 		// Weights ship in the wheel. Never let a missing file become a download.
 		env: { ...pythonEnv(python), HTTP_PROXY: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9", http_proxy: "http://127.0.0.1:9", https_proxy: "http://127.0.0.1:9", NO_PROXY: "", no_proxy: "" } });
 	if (bin) out.push({ backend: "tesseract", version: [statSync(bin).mtimeMs, process.env.VIDEO_READ_TESSERACT_LANG],
-		bin, args: ["stdin", "stdout", "--psm", "11", ...(process.env.VIDEO_READ_TESSERACT_LANG ? ["-l", process.env.VIDEO_READ_TESSERACT_LANG] : [])], shards: 5, lines: false });
+		bin, args: ["stdin", "stdout", "--psm", "11", ...(process.env.VIDEO_READ_TESSERACT_LANG ? ["-l", process.env.VIDEO_READ_TESSERACT_LANG] : [])], shards: videoWorkers, lines: false });
 	return out;
 }
 
 // On a miss, spend a bounded time looking at more of the video. Keyframes cost
 // about 1 ms each to decode, against tens of ms to seek anywhere else.
-const ocrMs = new Map<string, number>(); // Measured cost per frame, by index.
 const deepFrames = 384, deepSeeks = 96, deepMs = 8000;
-async function deepen(ocr: Ocr, opts: Search & { meta: VideoMeta; end: number }, cards: Card[], frameMs: number) {
-	const deadline = performance.now() + deepMs - (ocr.startMs ?? 0);
+async function deepen(read: (frames: Promise<Frame[]>[]) => Promise<Card[]>, opts: Search & { meta: VideoMeta; end: number }, cards: Card[], certain: (cards: Card[]) => boolean, size: number) {
+	const deadline = performance.now() + deepMs;
 	const { signal, start = 0, end, meta } = opts, file = resolve(opts.file);
 	const { keys } = await packetScan(file, meta, { start, end }, signal).catch(() => { throwIfAborted(signal); return { keys: [] as number[] }; });
-	const count = Math.min(deepFrames, Math.floor(end - start), Math.floor((deadline - performance.now()) / frameMs));
-	if (count < 1) return;
+	const count = Math.min(deepFrames, Math.floor(end - start));
 	const near = (t: number) => cards.some(c => Math.abs(c.pts - t) < 0.5), picked: number[] = [], gaps: number[] = [];
 	for (let i = 0, k = 0; i < count; i++) {
 		const middle = start + (i + 0.5) * (end - start) / count, stop = start + (i + 1) * (end - start) / count;
@@ -897,21 +1049,36 @@ async function deepen(ocr: Ocr, opts: Search & { meta: VideoMeta; end: number },
 		if (!near(key ?? middle)) (key === undefined ? gaps : picked).push(key ?? middle);
 	}
 	const n = Math.min(gaps.length, deepSeeks);
-	const times = picked.concat(Array.from({ length: n }, (_, i) => gaps[Math.floor((i + 0.5) * gaps.length / n)])).sort((a, b) => a - b);
-	return index(ocr, await readTargets(file, meta, times, keys, end, signal), signal);
-}
-
-async function index(ocr: Ocr, frames: Awaited<ReturnType<typeof extract>>, signal?: AbortSignal): Promise<Card[]> {
-	const texts = await recognize(ocr, frames, signal);
-	return frames.map((f, i) => ({ pts: f.timestamp, text: texts[i].replace(/\s+/g, " ").trim().slice(0, 16384) }));
+	const sought = Array.from({ length: n }, (_, i) => gaps[Math.floor((i + 0.5) * gaps.length / n)]);
+	// Every batch spans the whole range, so stopping early leaves no part of it unread.
+	// Vision starts four processes for each, so it gets larger ones.
+	const batches = [{ times: picked, size }, { times: sought, size: size / 2 }].flatMap(({ times, size }) => {
+		const parts = Math.ceil(times.length / size);
+		return Array.from({ length: parts }, (_, i) => times.filter((_, j) => j % parts === i));
+	});
+	const decode = (times?: number[]) => {
+		const frames = times ? readTargets(file, meta, times, keys, end, signal) : [];
+		for (const group of frames) group.catch(() => {}); // Never read if an earlier batch ends the search.
+		return frames;
+	};
+	const found: Card[] = [];
+	let slowest = 0, next = decode(batches[0]);
+	for (let i = 0; i < batches.length; i++) {
+		const begun = performance.now(), frames = next;
+		if (begun + slowest > deadline) break;
+		next = decode(batches[i + 1]);
+		found.push(...await read(frames));
+		if (certain(found)) return { found, complete: false };
+		slowest = Math.max(slowest, performance.now() - begun);
+	}
+	return { found, complete: true };
 }
 
 export async function searchVideoText(opts: Search & { maxCandidates?: number; meta?: VideoMeta }): Promise<TextResult> {
 	validate(opts);
-	const { signal, maxCandidates = 64, limit = 8 } = opts;
-	let frames: Awaited<ReturnType<typeof extract>> | undefined;
+	const { maxCandidates = 64, limit = 8 } = opts;
 	if (!Number.isSafeInteger(maxCandidates) || maxCandidates < 1 || maxCandidates > 256) throw new VideoError("Invalid OCR candidate budget");
-	const backends = await ocrBackends(opts.query, signal);
+	const backends = await ocrBackends(opts.query, opts.signal);
 	if (!backends.length) return { hits: [], indexedFrames: 0, cached: false, backend: "unavailable",
 		unavailable: "Install macOS Command Line Tools for Vision OCR or install tesseract." };
 	const indexes = backends.map(ocr => {
@@ -921,37 +1088,51 @@ export async function searchVideoText(opts: Search & { maxCandidates?: number; m
 	const valid = (c: Card) => Number.isFinite(c.pts) && typeof c.text === "string";
 	const show = (backend: string, cards: Card[], cached: boolean) => ({ hits: textHits(cards, opts.query, limit), indexedFrames: cards.length, backend, cached });
 	const searchable = alternatives(opts.query).some(q => words(q).length);
-	const found = (cards: Card[]) => !searchable || textHits(cards, opts.query, 1).some(h => h.score >= 0.8);
+	const found = (cards: Card[], score = 0.8) => !searchable || textHits(cards, opts.query, 1).some(h => h.score >= score);
 	for (const { ocr, deep } of indexes) {
 		const cards = cached(deep, valid);
 		if (cards) return show(ocr.backend, cards, true);
 	}
-	let failure: unknown;
 	const warm = indexes.find(({ path }) => existsSync(path));
-	for (const { ocr, path, deep } of warm ? [warm, ...indexes.filter(i => i !== warm)] : indexes) {
-		let cards = cached(path, valid);
-		const existing = !!cards;
-		try {
-			if (!cards) {
-				if (ocr.backend === "rapidocr" && !process.env.VIDEO_READ_OCR_PYTHON && backends.length > 1 &&
-					!/^cuda/m.test(await run(ocr.bin, [...ocr.args, "check"], "OCR", signal, 30_000, { env: ocr.env }))) continue;
-				frames ??= await extract(opts, maxCandidates);
-				const start = performance.now();
-				cards = await index(ocr, frames, signal);
-				ocrMs.set(path, Math.max(10, (performance.now() - start - (ocr.startMs ?? 0)) / Math.max(1, frames.length)));
-				throwIfAborted(signal);
-				save(path, cards);
-			}
-		} catch (err) { throwIfAborted(signal); failure = err; continue; }
-		if (opts.maxCandidates !== undefined || found(cards)) return show(ocr.backend, cards, existing);
-		const meta = opts.meta ?? await probeVideo(resolve(opts.file), signal);
-		const more = await deepen(ocr, { ...opts, meta, end: Math.min(opts.end ?? Infinity, meta.duration ?? Infinity) }, cards, ocrMs.get(path) ?? 60)
-			.catch((): Card[] => { throwIfAborted(signal); return []; }); // Keep the first index, and don't stall again.
-		if (more) {
-			cards = cards.concat(more).sort((a, b) => a.pts - b.pts);
-			save(deep, cards);
+	// Ends the OCR process and any decoding that the answer no longer needs.
+	const work = new AbortController(), signal = AbortSignal.any([work.signal, ...(opts.signal ? [opts.signal] : [])]);
+	let frames: ReturnType<typeof extract> | undefined, failure: unknown;
+	try {
+		for (const { ocr, path, deep } of warm ? [warm, ...indexes.filter(i => i !== warm)] : indexes) {
+			let cards = cached(path, valid);
+			const existing = !!cards;
+			if (cards && (opts.maxCandidates !== undefined || found(cards))) return show(ocr.backend, cards, true);
+			const meta = opts.meta ?? await probeVideo(resolve(opts.file), signal);
+			const range = { ...opts, signal, meta, end: Math.min(opts.end ?? Infinity, meta.duration ?? Infinity) };
+			const rapid = ocr.backend === "rapidocr" ? openRapid(ocr, meta, signal) : undefined;
+			// Several short-lived processes share the frames of the others, so those wait for all of them.
+			const read = async (groups: Promise<Frame[]>[]) => (await Promise.all((rapid ? groups : [Promise.all(groups).then(g => g.flat())]).map(async group => {
+				const images = (await group).sort((a, b) => a.timestamp - b.timestamp);
+				const texts = await (rapid ? rapid.read(images) : recognize(ocr, images, signal));
+				if (ocr.warm) ocr.warm = false; // Only the first Vision process loads a cold model.
+				return images.map((f, i) => ({ pts: f.timestamp, text: texts[i].replace(/\s+/g, " ").trim().slice(0, 16384) }));
+			}))).flat().sort((a, b) => a.pts - b.pts);
+			try {
+				if (!cards) {
+					frames ??= extract(range, maxCandidates);
+					frames.then(groups => groups.forEach(group => group.catch(() => {})), () => {});
+					// Without a GPU, Tesseract is faster.
+					if (rapid && !process.env.VIDEO_READ_OCR_PYTHON && backends.length > 1 && await rapid.device !== "cuda") {
+						rapid.close();
+						continue;
+					}
+					cards = await read(await frames);
+					throwIfAborted(opts.signal);
+					save(path, cards);
+				}
+			} catch (err) { throwIfAborted(opts.signal); rapid?.close(); failure = err; continue; }
+			if (opts.maxCandidates !== undefined || found(cards)) return show(ocr.backend, cards, existing);
+			// If more fails, keep the first index, and don't stall again.
+			const more = await deepen(read, range, cards, cards => found(cards, 0.95), ocr.warm === undefined ? 48 : 96).catch(() => { throwIfAborted(opts.signal); return { found: [], complete: true }; });
+			cards = cards.concat(more.found).sort((a, b) => a.pts - b.pts);
+			save(more.complete ? deep : path, cards);
+			return show(ocr.backend, cards, existing && !more.found.length);
 		}
-		return show(ocr.backend, cards, existing && !more?.length);
-	}
-	throw failure;
+		throw failure;
+	} finally { work.abort(); }
 }
