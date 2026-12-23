@@ -700,20 +700,22 @@ while let line = readLine() {
 const visionHash = createHash("sha256").update(visionSource).digest("hex").slice(0, 16);
 let visionCompileFailed = false;
 async function vision(signal?: AbortSignal) {
-	const path = join(directory("bin"), `vision-ocr-${visionHash}`);
+	// macOS keeps the models it compiles for the Neural Engine, which can take a minute, under the program's
+	// signing identifier. For a local build that is the file name given to the linker, so never vary it.
+	const name = "video-read-ocr", path = join(directory("bin", visionHash), name);
 	if (existsSync(path)) return path;
 	if (visionCompileFailed || !executable("swiftc")) return;
-	const temp = path + "." + randomUUID();
+	const temp = mkdtempSync(join(directory("bin"), "build-"));
 	try {
 		// /usr/bin/swiftc is a GUI installer stub when Command Line Tools are missing.
 		await run("xcode-select", ["-p"], "Developer tools check", signal, 2000);
-		await run("swiftc", ["-", "-o", temp], "Vision compiler", signal, 90_000, { input: visionSource });
-		renameSync(temp, path);
+		await run("swiftc", ["-", "-o", join(temp, name)], "Vision compiler", signal, 90_000, { input: visionSource });
+		renameSync(join(temp, name), path);
 		return path;
 	} catch {
 		throwIfAborted(signal);
 		visionCompileFailed = true;
-	} finally { rmSync(temp, { force: true }); }
+	} finally { rmSync(temp, { recursive: true, force: true }); }
 }
 
 // Rolling six-second sums suppress I-frame spikes. Low-motion runs tend to
