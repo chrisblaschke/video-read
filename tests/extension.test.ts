@@ -289,7 +289,7 @@ test("reads made in one response all arrive, and one that can't fit says so inst
 	const many = { mode: "frames" as const, start: 0, end: 2, fps: 16 };
 	const ids = ["a", "b", "c", "d"], late: string[] = [];
 	await Promise.all(ids.map(id => read(id, many).catch(error => {
-		assert.match(String(error), /Too many images for one response/);
+		assert.match(String(error), /Too much for one response/);
 		late.push(id);
 	})));
 	assert.equal(late.length, 1);
