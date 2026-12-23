@@ -92,3 +92,11 @@ One trial per clip and system. `report` prints your own runs beside these, which
 - One trial each can't show a small difference. 33 against 36 has a sign test p of 0.25.
 - The clips are drawn, not filmed. Real footage has noise, camera motion and clutter that these lack.
 - We wrote both the tool and the questions. Other systems' setups were checked on a separate practice clip, but their authors might do better.
+
+## Speed of the tool itself
+
+`bench/perf/perf.py` times two checkouts against each other on the same clips, without a model, and reports any difference in receipts, pictures or sound.
+
+```bash
+uv run bench/perf/perf.py ../old-checkout . --runs 5
+```
