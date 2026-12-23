@@ -160,7 +160,7 @@ test("failed scene scan retains packet peaks and troughs; packet failure restore
   assert.equal(hybrid.sampling, "hybrid");
   assert.deepEqual(hybrid.sheets.flatMap(s => s.tiles.map(t => t.pts)), pts);
   failPackets = true;
-  const fallback = await generateStoryboard(path, meta, opts);
+  const fallback = await generateStoryboard(path, { ...meta }, opts); // The packets are remembered per recording.
   assert.equal(failures, 1);
   assert.equal(fallback.sampling, "uniform");
   assert.deepEqual(fallback.sheets.flatMap(s => s.tiles.map(t => t.pts)),
