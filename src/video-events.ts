@@ -191,7 +191,7 @@ export async function analyzePacketStats(path: string, meta: VideoMeta,
 // Moments when part of the picture changes and then changes back: a pop-up, a warning
 // light, a passer-by, a single odd shot. Packet sizes rarely show these. Compare small
 // frames with those 1-8 s before and after, against how often each spot does that anyway.
-export const maxChangeSpan = 3600;
+export const maxChangeSpan = 3601; // An hour's recording is often a few pictures longer.
 const grid = { width: 128, height: 72 }, cells = grid.width * grid.height * 3 / 2, blocks = cells / 128;
 export async function briefChanges(path: string, meta: VideoMeta, opts: Range & { limit?: number }, signal?: AbortSignal) {
 	const { start, end } = interval(meta, opts, signal), span = end - start;
