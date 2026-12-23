@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { ChildProcess, execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { probeVideo } from "../src/video-frames.ts";
-import { analyzeAudioEvents, analyzePacketStats, briefChanges } from "../src/video-events.ts";
+import { analyzeAudioEvents, analyzePacketStats, briefChanges, packetScan } from "../src/video-events.ts";
 
 async function fixture(t: TestContext, video: string, input?: Buffer) {
   const dir = mkdtempSync(join(tmpdir(), "pi-events-"));
@@ -112,6 +112,34 @@ test("a brief change in a still scene outranks periodic keyframes", async t => {
   const { highMotionWindows } = await analyzePacketStats(path, meta, { limit: 12, minSpacing: 1 });
   assert.ok(highMotionWindows.some(w => w.start === 37), JSON.stringify(highMotionWindows.map(w => w.start)));
   assert.equal(highMotionWindows.length, 12);
+});
+
+test("an MP4's own index gives the same packets as reading the whole file", async t => {
+  const { path } = await clip(t, ["-f", "lavfi", "-i", "testsrc2=s=160x96:r=25:d=6", "-c:v", "libx264", "-g", "40", "-preset", "veryfast"]);
+  const copy = (name: string, ...args: string[]) => {
+    const out = path.replace("clip.mkv", name);
+    execFileSync("ffmpeg", ["-v", "error", "-y", ...args, "-c", "copy", out]);
+    return out;
+  };
+  const whole = copy("whole.mp4", "-i", path);
+  // The last two can't be answered from the index: a cut between two pictures, and fragments.
+  for (const [file, indexed] of [[whole, true], [copy("front.mp4", "-itsoffset", "1.4", "-i", whole, "-movflags", "+faststart"), true],
+    [copy("cut.mp4", "-ss", "2.51", "-i", whole), false], [copy("parts.mp4", "-i", whole, "-movflags", "frag_keyframe+empty_moov"), false]] as const) {
+    const meta = await probeVideo(file), range = { start: 0, end: meta.duration! };
+    const proto = ChildProcess.prototype as any, spawn = proto.spawn;
+    let probes = 0;
+    const mock = t.mock.method(proto, "spawn", function(this: ChildProcess, options: any) { probes++; return spawn.call(this, options); });
+    const found = await packetScan(file, meta, range);
+    mock.mock.restore();
+    assert.equal(probes, indexed ? 0 : 1, file);
+    const lines = execFileSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,size,flags", "-of", "csv=p=0", file]).toString()
+      .trim().split("\n").map(l => l.split(",")).filter(([pts, , flags]) => Number(pts) >= 0 && !flags.includes("D"));
+    assert.equal(found.timeline.reduce((n, b) => n + b.packets, 0), lines.length);
+    assert.equal(found.timeline.reduce((n, b) => n + b.bytes, 0), lines.reduce((n, l) => n + Number(l[1]), 0));
+    const [num, den] = meta.timeBase.split("/").map(Number);
+    const keys = lines.filter(l => l[2].startsWith("K")).map(l => Number(l[0]) * num / den - meta.origin);
+    assert.ok(found.keys.length === keys.length && keys.every((k, i) => Math.abs(k - found.keys[i]) < 1e-6), String(found.keys));
+  }
 });
 
 test("brief changes find what appears and vanishes, not a lasting change, in source seconds", async t => {
