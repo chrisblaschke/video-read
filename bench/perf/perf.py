@@ -43,8 +43,8 @@ def psnr(a, b):
 
 def compare(old, new, dirs):
     """One verdict per call, with the details behind anything but `same`."""
-    if (old["error"], old["receipt"]) != (new["error"], new["receipt"]):
-        return "TEXT", f"  - {old['error'] or old['receipt']}\n  + {new['error'] or new['receipt']}"
+    if (old.get("error"), old.get("receipt")) != (new.get("error"), new.get("receipt")):
+        return "TEXT", f"  - {old.get('error') or old['receipt']}\n  + {new.get('error') or new['receipt']}"
     if old["media"] == new["media"]:
         return "same", ""
     files = [{p.name: p for p in sorted(d.glob("*"))} for d in dirs]
@@ -97,7 +97,7 @@ def main():
                     mid, cpu = [statistics.median(m) for m in ms], [statistics.median(r["cpu"] for r in side) for side in runs]
                     verdict, why = compare(first[0]["calls"][n], first[1]["calls"][n], [d / str(n) for d in dirs])
                     # The same checkout must also agree with itself, or a difference means nothing.
-                    steady = all(r["calls"][n]["receipt"] == f["calls"][n]["receipt"] for side, f in zip(runs, first) for r in side)
+                    steady = all(r["calls"][n].get("receipt") == f["calls"][n].get("receipt") for side, f in zip(runs, first) for r in side)
                     label = f"{name}" + (f"[{n}]" if len(case["calls"]) > 1 else "")
                     spread = max((max(m) - min(m)) / x for m, x in zip(ms, mid))
                     print(f"{label:<16}{mid[0]:>10.0f}{mid[1]:>10.0f}{mid[1] / mid[0] - 1:>+9.0%}{spread:>9.0%}{f'{cpu[0]:.1f}>{cpu[1]:.1f}' if n == 0 else '':>14}  {verdict}{'' if steady else ' (varies between runs)'}", flush=True)

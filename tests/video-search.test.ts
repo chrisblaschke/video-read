@@ -198,7 +198,7 @@ test("OCR shards retain blank pages and reject incomplete output without caching
 	assert.deepEqual(index.map((c: any) => c.text), Array.from({ length: 15 }, (_, i) => i % 3 === 1 ? "page "+i : ""));
 	const before = readdirSync(cache).sort(); // Vision discovery also creates bin/ on macOS.
 	mock("tesseract", "process.stdin.resume(); console.log('missing pages');");
-	await assert.rejects(searchVideoText({ file, query: "*", maxCandidates: 10 }), /Incomplete OCR/);
+	await assert.rejects(searchVideoText({ file, query: "*", maxCandidates: 30 }), /Incomplete OCR/);
 	assert.deepEqual(readdirSync(cache).sort(), before);
 });
 
@@ -362,6 +362,40 @@ test("an OCR miss reads more of the video once, and reports how much", async t =
 	assert.equal(read(), miss.indexedFrames);
 	const again = await searchVideoText({ file, query: "missing" });
 	assert.deepEqual([again.cached, again.indexedFrames, read()], [true, miss.indexedFrames, miss.indexedFrames]);
+});
+
+test("one RapidOCR process serves a whole search, stops at a clear hit, and gives way to Tesseract", { skip: process.platform !== "linux" }, async t => {
+	const { dir, file, mock, media } = sandbox(t);
+	media(200);
+	const venv = join(dir, ".venvs/rapidocr"), python = join(venv, "bin"), module = join(venv, "lib/python3/site-packages/rapidocr");
+	for (const path of [python, module]) mkdirSync(path, { recursive: true });
+	writeFileSync(join(module, "__init__.py"), "");
+	const log = join(dir, "log"), runs = () => { const text = existsSync(log) ? readFileSync(log, "utf8") : ""; rmSync(log, { force: true }); return text; };
+	mock("tesseract", `fs.appendFileSync("${log}", "T"); process.stdout.write(fs.readFileSync(0, "utf8").trimEnd().split("\\n").map(() => "tesseract").join("\\f"));`);
+	const rapid = (device: string, line: string) => {
+		mock("python3", `fs.appendFileSync("${log}", "R"); console.log("${device}"); let n = 0;
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+	if (Buffer.from(line, "base64").readUInt16BE() !== 0xffd8) process.exit(1);
+	n++; ${line}
+});`);
+		renameSync(join(dir, "python3"), join(python, "python"));
+	};
+	rapid("cuda", `console.log(JSON.stringify(["Frame " + n, n > 70 ? "gate open" : "gate shut"]));`);
+	const base = await searchVideoText({ file, query: "frame 7" });
+	assert.deepEqual([base.backend, base.cached, runs()], ["rapidocr", false, "R"]);
+	assert.equal(base.hits[0].snippet, "Frame 7 gate shut");
+	const deep = await searchVideoText({ file, query: "gate open", start: 2 });
+	assert.equal(runs(), "R", "the second look reuses the process");
+	assert.ok(deep.hits.length && deep.indexedFrames > 64 && deep.indexedFrames <= 112, String(deep.indexedFrames));
+	const more = await searchVideoText({ file, query: "absent", start: 2 });
+	assert.ok(more.indexedFrames > deep.indexedFrames, "a hit's partial index can still grow");
+	runs();
+	for (const [device, line] of [["cpu", ""], ["cuda", "process.exit(1);"]]) {
+		rapid(device, line);
+		const { backend } = await searchVideoText({ file, query: "tesseract", start: device === "cpu" ? 3 : 4 });
+		assert.equal(backend, "tesseract");
+		assert.match(runs(), /^R?T+R?T*$/);
+	}
 });
 
 test("snippets center on exact, fuzzy and split matches deep in a dense screen", async t => {
