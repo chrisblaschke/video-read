@@ -120,6 +120,7 @@ async function mp4Packets(path: string, meta: VideoMeta): Promise<Packets | unde
 			meta.timeBase !== `1/${scale(box(track, "mdia mdhd")!)}` || boxes(table, "stps").length || boxes(table, "sbgp").length ||
 			box(table, "stsd")!.readUInt32BE(4) !== 1) return;
 		const sizes = box(table, "stsz")!, count = sizes.readUInt32BE(8), same = sizes.readUInt32BE(4);
+		if (count > 2e7) return; // A day at 120 fps is half of that.
 		const pts = new Float64Array(count), size = new Uint32Array(count), key = new Uint8Array(count);
 		for (let i = 0; i < count; i++) if (!(size[i] = same || sizes.readUInt32BE(12 + i * 4))) return;
 		const runs = (table: Buffer, each: (i: number, value: number) => void) => {
