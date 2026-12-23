@@ -272,7 +272,7 @@ test("steering keeps the images it interrupts and renews the budget; the oldest 
 	recording(16);
 	ctx.model = { ...claude, contextWindow: 200_000 };
 	const many = { mode: "frames" as const, start: 0, end: 2, fps: 16 };
-	const ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]; // 320 images, over one budget of 288.
+	const ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]; // 320 images.
 	for (const id of ids) {
 		await read(id, many);
 		hooks.message_start({ message: { role: "user" } });

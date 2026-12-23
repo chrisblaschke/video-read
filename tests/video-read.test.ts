@@ -63,7 +63,7 @@ test("video budget spans assistant turns but expires with the request", async t 
   const { file, hooks, run, media, done } = fixture(t, true);
   const args = { file, start: 0, end: 4, mode: "frames", fps: 8 };
   await assert.rejects(run({ ...args, maxEdge: 1280 }), /18 frames/);
-  for (let i = 0; i < 9; i++) {
+  for (let i = 0; i < 18; i++) {
     const result = await run(args);
     assert.equal(result.details.astraMedia.frames, 32);
     media();
@@ -77,7 +77,7 @@ test("video budget spans assistant turns but expires with the request", async t 
 test("automatic windows share the remaining request frames without changing explicit rates", async t => {
   const { file, run, media, done } = fixture(t, true);
   const args = { file, mode: "frames", start: 0, end: 4 };
-  for (const fps of [8, 8, 8, 8, 8, 8, 8, 8, 7]) {
+  for (const fps of [...Array(17).fill(8), 7]) {
     await run({ ...args, fps });
     media(); done();
   }
@@ -207,12 +207,12 @@ test("first read decodes in parallel at 384, repeat crops default to 640 and exp
   assert.equal(peak(), 2);
   assert.match(first, /"width":1920.*"height":320.*"fps":4.*"audioStreams":1/);
   assert.match(first, /"framePTS":\[0,0.5\].*"maxEdge":384/);
-  assert.match(first, /budget left: 286 frames, 24 sheets/);
+  assert.match(first, /budget left: 574 frames, 24 sheets/);
   assert.equal(decodeWidth(media()), 384);
   done();
   const again = (await run({ ...args, crop: { x: 0, y: 0, width: 800, height: 320 } })).content[0].text;
   assert.doesNotMatch(again, /audioStreams|duration/);
-  assert.match(again, /budget left: 284 frames/);
+  assert.match(again, /budget left: 572 frames/);
   assert.equal(decodeWidth(media()), 640);
   done();
   await run({ ...args, maxEdge: 1600 });
@@ -395,7 +395,7 @@ test("one preflight reports span, audio and both frame budgets with no decoding 
   assert.equal(media(), undefined);
   const fixed = await run({ file, mode: "frames", windows: windows.slice(0,2), maxEdge: 900, fps: retry });
   assert.match(fixed.content[0].text, /"audioStreams":1/);
-  assert.match(fixed.content[0].text, /budget left: 252 frames, 24 sheets/);
+  assert.match(fixed.content[0].text, /budget left: 540 frames, 24 sheets/);
   assert.deepEqual(fixed.details.astraMedia, { frames: 36, audio: 0 });
 });
 
@@ -438,7 +438,7 @@ test("a batch exceeding 6 MiB fails atomically even when either window alone fit
   assert.equal(media(), undefined);
   const result = await run({ file, ...a });
   assert.match(result.content[0].text, /"audioStreams":0/);
-  assert.match(result.content[0].text, /budget left: 283 frames/);
+  assert.match(result.content[0].text, /budget left: 571 frames/);
 });
 
 test("without libopus, oversize audio stages nothing and leaves budget for retry", async t => {
@@ -456,7 +456,7 @@ test("without libopus, oversize audio stages nothing and leaves budget for retry
   assert.equal(media(), undefined);
   const retry = await run({ file, start: 0, end: 1 });
   assert.match(retry.content[0].text, /"duration":160/);
-  assert.match(retry.content[0].text, /budget left: 287 frames, 24 sheets, 23\.9\d MiB/);
+  assert.match(retry.content[0].text, /budget left: 575 frames, 24 sheets, 23\.9\d MiB/);
 });
 
 test("only overflow uses Opus, sized across all 240 s and 36 frames or one 300 s clip", async t => {
@@ -532,7 +532,7 @@ test("storyboards round tile PTS down to tenths, retain sheets and leave the raw
   const first = await run({ file, mode: "storyboard", samples: 64 });
   assert.match(first.content[0].text, /"duration":16/);
   assert.match(first.content[0].text, /balanced, 64\/64 moments: #01=0s #02=0\.2s .*#64=15\.7s/);
-  assert.match(first.content[0].text, /budget left: 288 frames, 20 sheets/);
+  assert.match(first.content[0].text, /budget left: 576 frames, 20 sheets/);
   assert.deepEqual(first.details.astraMedia, { frames: 4, audio: 0 });
   assert.equal(decodeWidth(media()), 1024);
   done();
@@ -545,7 +545,7 @@ test("storyboards round tile PTS down to tenths, retain sheets and leave the raw
   await run({ file, mode: "storyboard", samples: 128 }); media(); done();
   await run({ file, mode: "storyboard", samples: 64 }); media(); done();
   await assert.rejects(run({ file, mode: "storyboard", samples: 4 }), /budget reached/);
-  assert.match((await run({ file, start: 0, end: 1 })).content[0].text, /budget left: 286 frames, 0 sheets/);
+  assert.match((await run({ file, start: 0, end: 1 })).content[0].text, /budget left: 574 frames, 0 sheets/);
 });
 
 test("storyboards default to 48 moments across spans and honor overrides", async t => {
