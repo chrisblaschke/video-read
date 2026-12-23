@@ -207,7 +207,7 @@ export async function readFrames(path: string, meta: VideoMeta, opts: FrameOptio
 	if (signal?.aborted) throw cancelled();
 	const { start, end, fps, maxEdge } = opts;
 	if (![start, end, fps].every(Number.isFinite) || start < 0 || end <= start || end - start > 3600 || fps <= 0 ||
-		(end - start) * fps > 32 + 1e-8 || !Number.isSafeInteger(maxEdge) || maxEdge < 1 || maxEdge > 1920)
+		(end - start) * fps > 96 + 1e-8 || !Number.isSafeInteger(maxEdge) || maxEdge < 1 || maxEdge > 1920)
 		throw new VideoError("Invalid video interval, frame budget or size");
 	validateCrop(opts.crop, meta);
 	const span = end - start;

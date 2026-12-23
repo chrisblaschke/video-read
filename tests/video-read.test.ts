@@ -32,12 +32,9 @@ function fixture(t: TestContext, silent = false) {
 
 test("video_read: aligned frames and native audio, retry and request retention", async t => {
   const { file, hooks, run, media, done } = fixture(t);
-  const meta = await run({ file });
-  assert.equal(JSON.parse(meta.content[0].text).width, 160);
-  assert.equal(media(), undefined);
-  const first = run({ file, start: 0, end: 4, fps: 2 });
-  await assert.rejects(run({ file }), /one video_read/);
-  const receipt = await first;
+  // A file alone is a whole short clip, with its metadata.
+  const receipt = await run({ file });
+  assert.match(receipt.content[0].text, /"width":160.*\n\{"window":\[0,4\]/);
   assert.doesNotMatch(JSON.stringify(receipt), /base64/);
   assert.match(receipt.content[0].text, /"missing":\[\[1,2\]\]/);
   assert.deepEqual(receipt.details.astraMedia, { frames: 8, audio: 1 });
@@ -65,8 +62,8 @@ test("video_read: aligned frames and native audio, retry and request retention",
 test("video budget spans assistant turns but expires with the request", async t => {
   const { file, hooks, run, media, done } = fixture(t, true);
   const args = { file, start: 0, end: 4, mode: "frames", fps: 8 };
-  await assert.rejects(run({ ...args, maxEdge: 1280 }), /12 frames/);
-  for (let i = 0; i < 9; i++) {
+  await assert.rejects(run({ ...args, maxEdge: 1280 }), /18 frames/);
+  for (let i = 0; i < 18; i++) {
     const result = await run(args);
     assert.equal(result.details.astraMedia.frames, 32);
     media();
@@ -80,7 +77,7 @@ test("video budget spans assistant turns but expires with the request", async t 
 test("automatic windows share the remaining request frames without changing explicit rates", async t => {
   const { file, run, media, done } = fixture(t, true);
   const args = { file, mode: "frames", start: 0, end: 4 };
-  for (const fps of [8, 8, 8, 8, 8, 8, 8, 8, 7]) {
+  for (const fps of [...Array(17).fill(8), 7]) {
     await run({ ...args, fps });
     media(); done();
   }
@@ -118,10 +115,10 @@ test("silent recording: no invented sound, no stale media or remote sources", as
     });
   }
   assert.equal(media(), undefined);
-  await assert.rejects(run({ ...args, fps: 25 }), /32 frames/);
+  await assert.rejects(run({ ...args, fps: 50 }), /96 frames/);
   await assert.rejects(run({ ...args, crop: { x: 150, y: 0, width: 20, height: 20 } }), /crop/);
   await assert.rejects(run({ ...args, file: "https://example.invalid/video.mp4" }), /local/);
-  await assert.rejects(run({ file, end: 1 }), /both start and end/);
+  assert.match((await run({ file, end: 1 })).content[0].text, /"window":\[0,1\]/);
   const blocked = await hooks.tool_call({ toolName: "video_read", input: { file: join(homedir(), ".ssh", "id_ed25519") } }, ctx);
   assert.equal(blocked.block, true);
   appendFileSync(file, "changed");
@@ -210,12 +207,12 @@ test("first read decodes in parallel at 384, repeat crops default to 640 and exp
   assert.equal(peak(), 2);
   assert.match(first, /"width":1920.*"height":320.*"fps":4.*"audioStreams":1/);
   assert.match(first, /"framePTS":\[0,0.5\].*"maxEdge":384/);
-  assert.match(first, /budget left: 286 frames, 24 sheets/);
+  assert.match(first, /budget left: 574 frames, 24 sheets/);
   assert.equal(decodeWidth(media()), 384);
   done();
   const again = (await run({ ...args, crop: { x: 0, y: 0, width: 800, height: 320 } })).content[0].text;
   assert.doesNotMatch(again, /audioStreams|duration/);
-  assert.match(again, /budget left: 284 frames/);
+  assert.match(again, /budget left: 572 frames/);
   assert.equal(decodeWidth(media()), 640);
   done();
   await run({ ...args, maxEdge: 1600 });
@@ -278,60 +275,37 @@ test("visual windows inherit crop and allow an override; audio ignores all inher
   assert.deepEqual(images.map((p: any) => decodeWidth([p])), [80,80,112]);
 });
 
-test("batches accept 15 + 18 and 6 × 6 frames, and suggest a usable rate after per-window rounding", async t => {
+test("windows share 96 frames, 18 of them above 640px, and errors suggest a usable rate", async t => {
   const { file, run, media, done } = fixture(t, true);
-  const args = { file, mode: "frames", fps: 10 };
-  const two = [{ start: 0, end: 1.5 }, { start: 2, end: 3.8 }];
-  const six = Array.from({length: 6}, (_,i) => ({ start: i * .6, end: (i+1) * .6 }));
-  for (const [windows, count] of [[two, 33], [six, 36]] as const) {
-    const batch = await run({ ...args, windows });
-    assert.equal(batch.details.astraMedia.frames, count);
-    assert.equal(media().filter((p: any) => p.type === "input_image").length, count);
-    done();
-  }
+  const args = { file, mode: "frames", fps: 24.5 };
   const windows = [{ start: 0, end: 1.85 }, { start: 1.9, end: 4 }];
   const error = await run({ ...args, windows }).catch((e: Error) => e);
-  assert.match(error.message, /36 frames across windows/);
+  assert.match(error.message, /98 frames required.*96 frames across windows/);
   const fps = Number(/uniform fps <= ([\d.]+)/.exec(error.message)?.[1]);
-  assert.equal(fps, 9.047619); // 36 / 3.95 would round to 17 + 20, still one too many.
-  assert.equal((await run({ ...args, windows, fps })).details.astraMedia.frames, 36);
-});
-
-test("high-resolution windows share 18 frames within 36 total and still cap each at 12", async t => {
-  const { file, run, media, done } = fixture(t, true);
-  const args = { file, mode: "frames", maxEdge: 960, fps: 10 };
-  const pair = [{ start: 0, end: 1 }, { start: 1, end: 2 }];
-  await assert.rejects(run({ ...args, windows: [pair[0], { start: 1, end: 2.3 }] }), /12 frames/);
-  await assert.rejects(run({ ...args, windows: pair }), /18 frames across windows.*fps <= 9/);
-  const windows = [...pair, { start: 2, end: 4, maxEdge: 640 }];
-  assert.equal((await run({ ...args, windows, fps: 9 })).details.astraMedia.frames, 36);
+  // The source has 10 frames a second, so asking for more gives each of them once.
+  assert.ok(fps > 23 && (await run({ ...args, windows, fps })).details.astraMedia.frames >= 38);
   media(); done();
-  const automatic = await run({ ...args, windows: Array(6).fill({ start: 0, end: 4 }), fps: undefined });
-  assert.equal(automatic.details.astraMedia.frames, 18);
-});
-
-test("ceil frame counts at 640 and 641px: strict per-window and shared caps survive inheritance and clipping", async t => {
-  const { file, run, done } = fixture(t, true);
-  for (const [maxEdge, per, total] of [[640,32,36], [641,12,18]]) {
-    const args = { file, mode: "frames", maxEdge, fps: 10 };
-    const a = { start: 0, end: per / 10 };
-    const b = { start: 4 - (total - per) / 10, end: 99 };
-    await assert.rejects(run({ ...args, ...a, end: a.end + 0.001 }), new RegExp(`${per+1} frames.*max ${per} frames`));
-    await assert.rejects(run({ ...args, windows: [a, { ...b, start: b.start - 0.001 }] }),
-      new RegExp(`${total+1} frames required.*max ${total} frames across windows`));
-    const ok = await run({ ...args, windows: [a,b] });
-    assert.equal(ok.details.astraMedia.frames, total);
-    assert.match(ok.content[0].text, /Window B .*"clippedAtEnd":true/);
+  for (const [maxEdge, total] of [[640, 96], [641, 18]]) {
+    const args = { file, mode: "frames", maxEdge, fps: 30 }, end = total / 30;
+    await assert.rejects(run({ ...args, start: 0, end: end + 0.001 }), new RegExp(`${total + 1} frames.*max ${total} frames`));
+    await assert.rejects(run({ ...args, windows: [{ start: 0, end: 0.1 }, { start: 0.1, end: end + 0.001 }] }),
+      new RegExp(`${total + 1} frames required.*max ${total} frames across windows`));
+    assert.ok((await run({ ...args, start: 0, end })).details.astraMedia.frames);
     done();
   }
+  const large = { start: 0, end: 0.9, maxEdge: 960 };
+  assert.equal((await run({ ...args, fps: 10, windows: [large, large, { start: 0, end: 4 }] })).details.astraMedia.frames, 58);
+  media(); done();
+  const automatic = await run({ ...args, windows: Array(6).fill({ start: 0, end: 4 }), maxEdge: 960, fps: undefined });
+  assert.equal(automatic.details.astraMedia.frames, 18);
 });
 
 test("an automatic window requires only one slot and never reduces a neighboring explicit rate", async t => {
   const { file, run } = fixture(t, true);
-  const a = { start: 0, end: 3.2, fps: 10 }, b = { start: 0, end: 0.3, fps: 10 }, auto = { start: 0, end: 4 };
-  await assert.rejects(run({ file, windows: [a, b, auto, auto] }), /37 frames required.*36 frames across windows/);
+  const a = { start: 0, end: 3.2, fps: 10 }, b = { start: 0, end: 1.6, fps: 10 }, auto = { start: 0, end: 4 };
+  await assert.rejects(run({ file, windows: [a, a, a, auto] }), /97 frames required.*96 frames across windows/);
   const result = await run({ file, windows: [a, b, auto] });
-  assert.equal(result.details.astraMedia.frames, 36);
+  assert.equal(result.details.astraMedia.frames, 49);
   assert.match(result.content[0].text, /Window C .*"framePTS":\[0\]/);
 });
 
@@ -366,7 +340,7 @@ test("batched audio allows 160 seconds paired and 240 audio-only; single reads r
   const file = join(ctx.cwd, "audio.mkv");
   execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=s=16x16:r=1:d=301", "-f", "lavfi", "-i", "sine=d=301:r=8000",
     "-c:v", "ffv1", "-c:a", "pcm_s16le", file]);
-  await assert.rejects(run({ file, start: 0, end: 60.001 }), /0.001–60 seconds/);
+  await assert.rejects(run({ file, start: 0, end: 120.001 }), /0.001–120 seconds/);
   await assert.rejects(run({ file, mode: "audio", start: 0, end: 300.001 }), /0.001–300 seconds/);
   const mixed = [{ start: 0, end: 60 }, { start: 121, end: 500, mode: "audio" }, { start: 0, end: 300, mode: "frames" }];
   await assert.rejects(run({ file, windows: [mixed[0], { ...mixed[1], start: 120.999 }, mixed[2]] }),
@@ -392,7 +366,7 @@ test("long visual spans require frames mode and stop at 3600s after clipping", a
   const file = join(ctx.cwd, "hour.mkv");
   execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=s=16x16:r=1:d=3601", "-c:v", "ffv1", file]);
   const args = { file, start: 0, end: 3600.001, fps: 1/1800 };
-  await assert.rejects(run(args), /both: choose 0.001–60 seconds/);
+  await assert.rejects(run(args), /both: choose 0.001–120 seconds/);
   await assert.rejects(run({ ...args, mode: "frames" }), /0.001–3600 seconds/);
   const result = await run({ ...args, start: 1, end: 4000, mode: "frames" });
   assert.match(result.content[0].text, /"window":\[1,3601\],"clippedAtEnd":true,"framePTS":\[1,1801\]/);
@@ -404,34 +378,34 @@ test("one preflight reports span, audio and both frame budgets with no decoding 
   execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=s=16x16:r=1:d=301", "-f", "lavfi", "-i", "sine=d=301:r=8000",
     "-c:v", "ffv1", "-c:a", "pcm_s16le", file]);
   const peak = observeDecoders(t);
-  const windows = [{ start: 0, end: 61 }, { start: 61, end: 122, maxEdge: 640 }, { start: 122, end: 241, mode: "audio" }];
+  const windows = [{ start: 0, end: 121 }, { start: 121, end: 242, maxEdge: 640 }, { start: 122, end: 241, mode: "audio" }];
   let retry = 0;
   await assert.rejects(run({ file, windows, maxEdge: 900, fps: 1 }), (e: Error) => {
     assert.ok(e instanceof VideoError);
-    assert.match(e.message, /Window A \[0,61\):.*0.001–60 seconds.*61 frames.*12 frames/);
-    assert.match(e.message, /Window B \[61,122\):.*0.001–60 seconds.*61 frames.*32 frames/);
-    assert.match(e.message, /241 seconds of audio.*240 seconds/);
-    assert.match(e.message, /61 frames required.*18 frames across windows/);
-    assert.match(e.message, /122 frames required.*36 frames across windows/);
+    assert.match(e.message, /Window A \[0,121\):.*0.001–120 seconds.*121 frames.*18 frames/);
+    assert.match(e.message, /Window B \[121,242\):.*0.001–120 seconds.*121 frames.*96 frames/);
+    assert.match(e.message, /361 seconds of audio.*240 seconds/);
+    assert.match(e.message, /121 frames required.*18 frames across windows/);
+    assert.match(e.message, /242 frames required.*96 frames across windows/);
     retry = Number(/uniform fps <= ([\d.]+)/.exec(e.message)?.[1]);
-    assert.equal(retry, 0.196721);
+    assert.equal(retry, 0.14876);
     return true;
   });
   assert.equal(peak(), 0);
   assert.equal(media(), undefined);
   const fixed = await run({ file, mode: "frames", windows: windows.slice(0,2), maxEdge: 900, fps: retry });
   assert.match(fixed.content[0].text, /"audioStreams":1/);
-  assert.match(fixed.content[0].text, /budget left: 264 frames, 24 sheets/);
-  assert.deepEqual(fixed.details.astraMedia, { frames: 24, audio: 0 });
+  assert.match(fixed.content[0].text, /budget left: 540 frames, 24 sheets/);
+  assert.deepEqual(fixed.details.astraMedia, { frames: 36, audio: 0 });
 });
 
 test("single and batched errors include independent option faults alongside frame counts", async t => {
   const { file, run } = fixture(t);
   const peak = observeDecoders(t);
-  const a = { start: 0, end: 4, fps: 10, crop: { x: 0, y: 0, width: 161, height: 20 } };
-  await assert.rejects(run({ file, ...a }), /crop.*40 frames.*32 frames.*uniform fps <= 8/);
+  const a = { start: 0, end: 4, fps: 25, crop: { x: 0, y: 0, width: 161, height: 20 } };
+  await assert.rejects(run({ file, ...a }), /crop.*100 frames.*96 frames.*uniform fps <= 24/);
   await assert.rejects(run({ file, windows: [a, { start: 0, end: 1, fps: 61, maxEdge: 63 }] }),
-    /Window A .*crop.*40 frames.*Window B .*maxEdge.*60 frames.*100 frames required/);
+    /Window A .*crop.*100 frames.*Window B .*maxEdge.*160 frames required/);
   assert.equal(peak(), 0);
 });
 
@@ -443,12 +417,12 @@ test("bad batches are rejected before starting any decoders", async t => {
   const peak = observeDecoders(t);
   const a = { start: 0, end: 2 }, b = { start: 2, end: 4 };
   for (const field of ["start", "end"]) await assert.rejects(run({ file, windows: [a,b], [field]: 1 }), /instead/);
-  await assert.rejects(run({ file, windows: [a,b], fps: 10 }), /36 frames across windows.*fps <= 9/);
-  await assert.rejects(run({ file, windows: [a,b], maxEdge: 900, fps: 7 }), /12 frames/);
+  await assert.rejects(run({ file, windows: [a,b], fps: 25 }), /96 frames across windows.*fps <= 24/);
+  await assert.rejects(run({ file, windows: [a,b], maxEdge: 900, fps: 7 }), /18 frames/);
   await assert.rejects(run({ file, windows: [{ ...a, mode: "audio", fps: 1 }] }), /require video frames/);
   for (const windows of [[], Array(9).fill(a)]) await assert.rejects(run({ file, windows }), /1–8/);
-  await assert.rejects(run({ file, windows: [{ ...a, fps: 9 }, { ...b, fps: 10 }] }), /36 frames/);
-  await assert.rejects(run({ file, windows: [{ ...a, fps: 17 }] }), /32 frames/);
+  await assert.rejects(run({ file, windows: [{ ...a, fps: 25 }, { ...b, fps: 24 }] }), /96 frames/);
+  await assert.rejects(run({ file, windows: [{ ...a, fps: 49 }] }), /96 frames/);
   await assert.rejects(run({ file: long, mode: "audio", windows: [{ start: 0, end: 80 }, { start: 5, end: 85 }, { start: 9, end: 90 }] }), /240 seconds/);
   await assert.rejects(run({ file, windows: [a,b], mode: "storyboard" }), /^VideoError: Mode storyboard doesn't take windows\.$|^Error: Mode storyboard doesn't take windows\.$/);
   assert.equal(peak(), 0);
@@ -464,7 +438,7 @@ test("a batch exceeding 6 MiB fails atomically even when either window alone fit
   assert.equal(media(), undefined);
   const result = await run({ file, ...a });
   assert.match(result.content[0].text, /"audioStreams":0/);
-  assert.match(result.content[0].text, /budget left: 283 frames/);
+  assert.match(result.content[0].text, /budget left: 571 frames/);
 });
 
 test("without libopus, oversize audio stages nothing and leaves budget for retry", async t => {
@@ -482,7 +456,7 @@ test("without libopus, oversize audio stages nothing and leaves budget for retry
   assert.equal(media(), undefined);
   const retry = await run({ file, start: 0, end: 1 });
   assert.match(retry.content[0].text, /"duration":160/);
-  assert.match(retry.content[0].text, /budget left: 287 frames, 24 sheets, 23\.9\d MiB/);
+  assert.match(retry.content[0].text, /budget left: 575 frames, 24 sheets, 23\.9\d MiB/);
 });
 
 test("only overflow uses Opus, sized across all 240 s and 36 frames or one 300 s clip", async t => {
@@ -533,9 +507,9 @@ test("long intervals default to packet analysis and share a single frame allowan
   const shorter = (await run({ file, mode: "events", start: 600 })).content[0].text;
   assert.match(shorter, /No audio track/);
   const batch = await run({ file, mode: "frames", windows: [{ start: 0, end: 30 }, { start: 580, end: 610 }] });
-  assert.equal(batch.details.astraMedia.frames, 36);
+  assert.equal(batch.details.astraMedia.frames, 48);
   const labels = media().filter((p: any) => p.type === "input_text" && p.text.startsWith("Frame at"));
-  assert.equal(labels[18].text, "Frame at 580 s");
+  assert.equal(labels[24].text, "Frame at 580 s");
 });
 
 test("receipts and provider labels show fractional B-frame PTS rounded down to milliseconds", async t => {
@@ -558,7 +532,7 @@ test("storyboards round tile PTS down to tenths, retain sheets and leave the raw
   const first = await run({ file, mode: "storyboard", samples: 64 });
   assert.match(first.content[0].text, /"duration":16/);
   assert.match(first.content[0].text, /balanced, 64\/64 moments: #01=0s #02=0\.2s .*#64=15\.7s/);
-  assert.match(first.content[0].text, /budget left: 288 frames, 20 sheets/);
+  assert.match(first.content[0].text, /budget left: 576 frames, 20 sheets/);
   assert.deepEqual(first.details.astraMedia, { frames: 4, audio: 0 });
   assert.equal(decodeWidth(media()), 1024);
   done();
@@ -571,7 +545,7 @@ test("storyboards round tile PTS down to tenths, retain sheets and leave the raw
   await run({ file, mode: "storyboard", samples: 128 }); media(); done();
   await run({ file, mode: "storyboard", samples: 64 }); media(); done();
   await assert.rejects(run({ file, mode: "storyboard", samples: 4 }), /budget reached/);
-  assert.match((await run({ file, start: 0, end: 1 })).content[0].text, /budget left: 286 frames, 0 sheets/);
+  assert.match((await run({ file, start: 0, end: 1 })).content[0].text, /budget left: 574 frames, 0 sheets/);
 });
 
 test("storyboards default to 48 moments across spans and honor overrides", async t => {
@@ -596,11 +570,11 @@ test("storyboards default to 48 moments across spans and honor overrides", async
 
 test("mode inference rejects conflicting discovery options and respects explicit modes", async t => {
   const { file, run } = fixture(t);
-  for (const args of [{ kind: "text", samples: 12 }, { samples: 64, eventKind: "packet" },
-    { query: "*", mode: "events" }, { mode: "frames", samples: 4 },
-    { mode: "storyboard", dense: true }, { mode: "events", scene: true },
-    { mode: "frames", dense: false }, { mode: "audio", scene: false }])
+  for (const args of [{ query: "*", mode: "events" }, { mode: "storyboard", windows: [{ start: 0, end: 1 }] }])
     await assert.rejects(run({ file, ...args }), /doesn't take/);
+  // Options that can't change what is read don't cost a retry.
+  for (const args of [{ samples: 16, eventKind: "packet" }, { mode: "frames", start: 0, end: 1, samples: 4 }, { mode: "events", fps: 1 }])
+    assert.match((await run({ file, ...args })).content[0].text, /Mode \w+ ignored (eventKind|samples|fps)\./);
   for (const args of [{ mode: "events", dense: "false" }, { mode: "storyboard", scene: 1 }])
     await assert.rejects(run({ file, ...args }), /booleans/);
   for (const args of [{ query: "*" }, { kind: "speech" }])
@@ -663,7 +637,7 @@ test("search returns ranked local OCR and ASR leads with verification guidance",
   for (const bad of [{ query: "" }, { query: " | " }, { query: " | * | " }, { query: "a".repeat(201) }, { kind: undefined }, { limit: 13 }]) await assert.rejects(run({ ...args, ...bad }), /Search requires/);
   const speech = (await run(args)).content[0].text;
   assert.match(speech, /"audioStreams":1/);
-  assert.match(speech, /speech discovery leads.*Verify with native video_read/);
+  assert.match(speech, /speech discovery leads.*to verify/);
   if (process.platform === "linux") assert.match(speech, /English-only backend/);
   assert.match(speech, /1\. \[2,2.5\)s .*Sarah/);
   const outline = (await run({ file, kind: "speech", query: " * " })).content[0].text;
@@ -672,7 +646,7 @@ test("search returns ranked local OCR and ASR leads with verification guidance",
   // A full video_read search must populate the same cache a later range checks.
   assert.match((await run({ ...args, start: 1, end: 2 })).content[0].text, /No intelligible speech detected in this range; use storyboard or kind:"text"\./);
   const ocr = (await run({ ...args, kind: "text", query: "Chapter" })).content[0].text;
-  assert.match(ocr, /text discovery leads.*Verify with native video_read/);
+  assert.match(ocr, /text discovery leads.*to verify/);
   assert.match(ocr, /1\. 2(?:\.\d+)?s .*Chapter Two/);
   assert.doesNotMatch(ocr, /audioStreams/);
   for (const [kind, query] of [["text", "Two | Chapter Two"], ["speech", "Sarah | Hello Sarah"]]) {
@@ -681,7 +655,8 @@ test("search returns ranked local OCR and ASR leads with verification guidance",
     assert.equal(snippets.length, 1);
     assert.equal(Buffer.byteLength(snippets[0][1]), 240);
   }
-  assert.equal(media(), undefined);
+  // Leads come with a picture of each, so that checking them takes no other call.
+  assert.equal(media().filter((p: any) => p.type === "input_image").length, 1);
 });
 
 test("video_read only takes media requests", t => {

@@ -27,6 +27,6 @@ for (const [n, args] of calls.entries()) {
 		for (const f of block.frames) { media.push({ frame: f.timestamp, sha: hash(f.jpeg), bytes: f.jpeg.length }); keep(`${b}-${f.timestamp.toFixed(3)}.jpg`, f.jpeg); }
 		if (block.audio) { media.push({ audio: block.audio.spans, sha: hash(block.audio.ogg), bytes: block.audio.ogg.length }); keep(`${b}.ogg`, block.audio.ogg); }
 	}
-	out.push({ ms, error, receipt: result?.receipt, media });
+	out.push({ ms, error: error ?? null, receipt: result?.receipt ?? null, media });
 }
 process.stdout.write(JSON.stringify({ loaded, calls: out }));

@@ -38,10 +38,9 @@ function setup(t: TestContext) {
 	return { tool, tools, hooks, read, request, assistant, recording, cwd, file, ctx };
 }
 
-test("registers one sequential, model-only video_read tool with the library schema", t => {
+test("registers one model-only video_read tool with the library schema", t => {
 	const { tool } = setup(t);
 	assert.equal(tool.name, "video_read");
-	assert.equal(tool.executionMode, "sequential");
 	assert.equal(tool.exposure, "model-only");
 	assert.deepEqual(tool.parameters, videoSpec.parameters);
 });
@@ -121,10 +120,7 @@ test("caller aborts do not expose their reason, retain old media or revive cance
 	const controller = new AbortController();
 	const pending = read("new", {}, controller.signal);
 	controller.abort(new Error(file));
-	await Promise.all([
-		assert.rejects(pending, { name: "AbortError", message: "Media read cancelled." }),
-		assert.rejects(read("blocked"), /only one video_read/),
-	]);
+	await assert.rejects(pending, { name: "AbortError", message: "Media read cancelled." });
 	await assert.rejects(read("pre", {}, controller.signal), { name: "AbortError", message: "Media read cancelled." });
 	assert.equal(request("old", "new", "pre"), undefined);
 	await read("fresh");
@@ -276,7 +272,7 @@ test("steering keeps the images it interrupts and renews the budget; the oldest 
 	recording(16);
 	ctx.model = { ...claude, contextWindow: 200_000 };
 	const many = { mode: "frames" as const, start: 0, end: 2, fps: 16 };
-	const ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]; // 320 images, over one budget of 288.
+	const ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]; // 320 images.
 	for (const id of ids) {
 		await read(id, many);
 		hooks.message_start({ message: { role: "user" } });
@@ -284,4 +280,22 @@ test("steering keeps the images it interrupts and renews the budget; the oldest 
 		assistant("toolUse");
 	}
 	assert.deepEqual(contextOf(hooks, ctx, ...ids)!.slice(1).map(images), [0, 0, 0, 0, 0, 0, 0, 32, 32, 32]);
+});
+
+test("reads made in one response all arrive, and one that can't fit says so instead of pushing out an unseen one", async t => {
+	const { hooks, read, recording, assistant, ctx } = setup(t);
+	recording(16);
+	ctx.model = { ...claude, contextWindow: 200_000 };
+	const many = { mode: "frames" as const, start: 0, end: 2, fps: 16 };
+	const ids = ["a", "b", "c", "d"], late: string[] = [];
+	await Promise.all(ids.map(id => read(id, many).catch(error => {
+		assert.match(String(error), /Too many images for one response/);
+		late.push(id);
+	})));
+	assert.equal(late.length, 1);
+	const seen = ids.filter(id => id !== late[0]);
+	assert.deepEqual(contextOf(hooks, ctx, ...seen)!.slice(1).map(images), [32, 32, 32]);
+	assistant("toolUse");
+	await read(late[0], many); // The model has seen the others, so now the oldest makes room.
+	assert.deepEqual(contextOf(hooks, ctx, ...ids)!.slice(1).map(images).sort(), [0, 32, 32, 32]);
 });

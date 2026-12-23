@@ -8,6 +8,8 @@
 uv run bench/generate.py                    # once: 220 MB in bench/media, about 5 minutes on 24 cores
 uv run bench/run.py video_read@HEAD         # any commit, branch or checkout path
 uv run bench/run.py report                  # tables, and pairwise wins and losses
+uv run bench/run.py video_read@HEAD --model anthropic/claude-opus-5-6   # another model, with results kept apart
+uv run bench/several.py && uv run bench/run.py video_read@HEAD --cases bench/several.json   # 4, 8 and 12 clips at once
 ```
 
 A commit is exported before it runs, so uncommitted edits don't leak in. Pass a checkout path to test those. `--only clip,clip` runs part of the set and `--trial 2` adds a repeat. Finished trials are skipped, so the same command resumes a stopped run.

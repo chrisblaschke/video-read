@@ -313,7 +313,7 @@ test("over-budget output is rejected, never truncated or silently downscaled", a
     "-vf", "loop=15:1:0", "-c:v", "ffv1", path], randomBytes(640 * 640 * 3));
   const meta = await probeVideo(path);
   await assert.rejects(readFrames(path, meta, { ...window, fps: 25 }), /too large; reduce/);
-  await assert.rejects(readFrames(path, meta, { ...window, fps: 33 }), /budget/);
+  await assert.rejects(readFrames(path, meta, { ...window, fps: 97 }), /budget/);
 });
 
 test("attached album art is not a video stream", async t => {
