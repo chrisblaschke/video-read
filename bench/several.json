@@ -1,0 +1,77 @@
+[
+ {
+  "id": "several_4",
+  "files": [
+   "several_4_1.mp4",
+   "several_4_2.mp4",
+   "several_4_3.mp4",
+   "several_4_4.mp4"
+  ],
+  "question": "In each of these 4 clips a number shows on the wall for a moment. Which number is it in each? Return {\"clip1\":integer,\"clip2\":integer,...} with one entry for each clip.",
+  "gold": {
+   "clip1": 691,
+   "clip2": 952,
+   "clip3": 920,
+   "clip4": 338
+  },
+  "tol": {}
+ },
+ {
+  "id": "several_8",
+  "files": [
+   "several_8_1.mp4",
+   "several_8_2.mp4",
+   "several_8_3.mp4",
+   "several_8_4.mp4",
+   "several_8_5.mp4",
+   "several_8_6.mp4",
+   "several_8_7.mp4",
+   "several_8_8.mp4"
+  ],
+  "question": "In each of these 8 clips a number shows on the wall for a moment. Which number is it in each? Return {\"clip1\":integer,\"clip2\":integer,...} with one entry for each clip.",
+  "gold": {
+   "clip1": 410,
+   "clip2": 122,
+   "clip3": 419,
+   "clip4": 624,
+   "clip5": 684,
+   "clip6": 402,
+   "clip7": 179,
+   "clip8": 791
+  },
+  "tol": {}
+ },
+ {
+  "id": "several_12",
+  "files": [
+   "several_12_1.mp4",
+   "several_12_2.mp4",
+   "several_12_3.mp4",
+   "several_12_4.mp4",
+   "several_12_5.mp4",
+   "several_12_6.mp4",
+   "several_12_7.mp4",
+   "several_12_8.mp4",
+   "several_12_9.mp4",
+   "several_12_10.mp4",
+   "several_12_11.mp4",
+   "several_12_12.mp4"
+  ],
+  "question": "In each of these 12 clips a number shows on the wall for a moment. Which number is it in each? Return {\"clip1\":integer,\"clip2\":integer,...} with one entry for each clip.",
+  "gold": {
+   "clip1": 906,
+   "clip2": 692,
+   "clip3": 208,
+   "clip4": 325,
+   "clip5": 240,
+   "clip6": 620,
+   "clip7": 244,
+   "clip8": 226,
+   "clip9": 223,
+   "clip10": 653,
+   "clip11": 698,
+   "clip12": 731
+  },
+  "tol": {}
+ }
+]

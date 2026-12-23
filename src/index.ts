@@ -45,7 +45,7 @@ const sees = (model?: Model) => model?.input?.includes("image") ?? true;
 function describe(model: Model) {
 	if (hears(model)) return videoSpec.description;
 	return videoSpec.description.replaceAll("paired A/V", sees(model) ? "frames + audio text" : "audio text").replace("on Astra.", sees(model) ?
-		"as frames, plus a local transcript and sound onset times instead of audio: you can't hear it, so never claim to." :
+		"as frames, plus a local transcript and sound onset times instead of audio: you can't hear it or get sounds identified, so never claim to." :
 		"as text only: you get no frames, sheets or sound. Use search, events, or mode:\"audio\" for a local transcript and sound onset times.");
 }
 
@@ -70,7 +70,8 @@ async function mediaClip(cwd: string, { file, stream = 0 }: VideoArgs) {
 	return { path, identity, stream };
 }
 
-type Media = { blocks: VideoBlock[]; stream: number; images: number; bytes: number; serialized?: string };
+// seen: a completed response has had it. Until then it can't be evicted.
+type Media = { blocks: VideoBlock[]; stream: number; images: number; bytes: number; seen?: boolean; serialized?: string };
 // Keep the full 24 MiB video budget plus serialized receipts and provider envelopes. Steering renews that budget.
 const retainedLimit = 26 * 1024 * 1024;
 
@@ -93,21 +94,25 @@ function* mediaParts({ blocks, stream }: Media, audio: boolean): Generator<{ tex
 export default function registerVideoRead(pi: VideoReadHost) {
 	// Images and sound for the current request only, by tool call. They never enter Pi's session.
 	const media = new Map<string, Media>();
-	let staged = false; // Read, but not yet seen by a completed response.
+	// Anthropic takes 600 images, or 100 with a 200k context. Pi's catalog rarely says.
+	const imageLimit = (model?: Model) => hears(model) ? Infinity : model?.inputLimits?.images?.maxPerRequest ?? ((model?.contextWindow ?? 0) > 200_000 ? 600 : 100);
 	function stage(id: string, entry: Media, model?: Model) {
 		media.delete(id);
+		const unseen = [entry, ...media.values()].filter(m => !m.seen);
+		const images = unseen.reduce((n,m) => n + m.images, 0);
+		if (images > imageLimit(model) || unseen.reduce((n,m) => n + m.bytes, 0) > retainedLimit)
+			throw new VideoError("Too many images for one response. Look at the other results first, then read this again.");
 		media.set(id, entry);
-		staged = true;
-		evict(id, model);
+		evict(model);
 	}
-	// Oldest first, but never the output being sent.
-	function evict(id: string, model?: Model) {
-		// Anthropic takes 600 images, or 100 with a 200k context. Pi's catalog rarely says.
-		const maxImages = hears(model) ? Infinity : model?.inputLimits?.images?.maxPerRequest ?? ((model?.contextWindow ?? 0) > 200_000 ? 600 : 100);
+	// Oldest first.
+	function evict(model?: Model) {
+		const maxImages = imageLimit(model);
 		let bytes = 0, images = 0;
 		for (const m of media.values()) { bytes += m.bytes; images += m.images; }
 		for (const [oldId, old] of media) {
-			if (oldId === id || (bytes <= retainedLimit && images <= maxImages)) break;
+			if (bytes <= retainedLimit && images <= maxImages) break;
+			if (!old.seen) continue;
 			media.delete(oldId);
 			bytes -= old.bytes;
 			images -= old.images;
@@ -115,11 +120,8 @@ export default function registerVideoRead(pi: VideoReadHost) {
 	}
 	let video = videoReader();
 	let videoRequest = new AbortController();
-	let reservation: symbol | undefined;
 	function resetMedia() {
 		media.clear();
-		staged = false;
-		reservation = undefined;
 		videoRequest.abort(new DOMException("Media read cancelled.", "AbortError"));
 		videoRequest = new AbortController();
 		video = videoReader();
@@ -135,7 +137,7 @@ export default function registerVideoRead(pi: VideoReadHost) {
 	pi.on("message_end", ({ message }) => {
 		if (message.role !== "assistant" || message.stopReason === "error") return;
 		if (message.stopReason === "aborted") return resetMedia();
-		staged = false;
+		for (const m of media.values()) m.seen = true;
 	});
 	pi.on("turn_end", (event = {}) => {
 		// Pi also ends a turn *after* executing tools, before their results are sent.
@@ -181,7 +183,7 @@ export default function registerVideoRead(pi: VideoReadHost) {
 				found.serialized = JSON.stringify(output);
 				found.bytes = Buffer.byteLength(found.serialized);
 				found.blocks = [];
-				evict(item.call_id, ctx.model);
+				evict(ctx.model);
 			}
 			return { ...item, output: JSON.parse(found.serialized) };
 		});
@@ -198,16 +200,15 @@ export default function registerVideoRead(pi: VideoReadHost) {
 	register(videoSpec.description);
 
 	async function execute(callId: string, args: VideoArgs, signal: AbortSignal | undefined, _update: unknown, ctx: Context) {
-		if (reservation || staged) throw new Error("Use only one video_read per response, not in parallel");
-		const token = reservation = Symbol();
-		const stop = signal ? AbortSignal.any([signal, videoRequest.signal]) : videoRequest.signal;
+		const run = videoRequest;
+		const stop = signal ? AbortSignal.any([signal, run.signal]) : run.signal;
 		try {
 			stop.throwIfAborted();
 			const clip = await mediaClip(ctx.cwd, args);
 			// Never charge a late read to the next request's reader.
 			stop.throwIfAborted();
 			const native = hears(ctx.model);
-			const result = await video(clip.path, clip.identity, args, stop, { rawAudio: native });
+			const result = await video(clip.path, clip.identity, args, stop, { rawAudio: native, pictures: sees(ctx.model) });
 			const after = await mediaClip(ctx.cwd, args);
 			stop.throwIfAborted();
 			if (after.path !== clip.path || after.identity !== clip.identity) throw new VideoError("Recording changed during decoding.");
@@ -238,13 +239,11 @@ export default function registerVideoRead(pi: VideoReadHost) {
 			return { content: [{ type: "text" as const, text }], details: native ? { astraMedia: { audio, frames: images } } : { images } };
 		} catch (error) {
 			if (stop.aborted) {
-				if (reservation === token) resetMedia();
+				if (run === videoRequest) resetMedia(); // Not when a newer run has already done so.
 				throw new DOMException("Media read cancelled.", "AbortError");
 			}
 			if (error instanceof VideoError) throw error;
 			throw new Error("Cannot read local video. Check the file, permissions and installed tools.");
-		} finally {
-			if (reservation === token) reservation = undefined;
 		}
 	}
 }

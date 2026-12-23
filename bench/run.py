@@ -19,6 +19,8 @@ from grade import grade
 
 MODEL, EFFORT = "gpt-6.3-astra", "high"
 PRICE = dict(input=8, cacheRead=.4, cacheWrite=8, output=40)  # dollars per million tokens, the API list price
+BASELINE = True  # compare with baseline.jsonl, which is all Astra
+PI_MODEL = f"openai-codex/{MODEL}"  # video_read, uniform, shell, claude-video and crv run on this one, or on --model
 SECONDS, CALLS = 600, int(os.environ.get("BENCH_CALLS", 40))  # the same limits for every system
 ENV = os.environ
 HOMEDIR = Path.home()
@@ -120,7 +122,7 @@ def command(arm, work, clip, case, out):
         tools, ext = "watch_video,get_frames,read_video,listen_audio,get_transcript", HERE / "arms/mcp.ts"
     args = ["pi", "-p", "--mode", "json", "--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-mcp", "--no-tools",
         *(["--tools", tools] if tools else []), "-e", str(ext), "-e", str(HERE / "arms/audit.ts"),
-        "--model", f"openai-codex/{MODEL}", "--thinking", EFFORT, "--system-prompt", SYSTEM.format(hint=hint), f"Video file: {clip}\n{case['question']}"]
+        "--model", PI_MODEL, "--thinking", EFFORT, "--system-prompt", SYSTEM.format(hint=hint), f"Video file{'s' if 'files' in case else ''}: {clip}\n{case['question']}"]
     return args, env
 
 
@@ -129,12 +131,17 @@ def trial(arm, case, n, media, out):
     if path.exists():
         return json.loads(path.read_text())
     path.parent.mkdir(parents=True, exist_ok=True)
-    clip = "clip" + Path(case["file"]).suffix  # the real name would give the answer away
-    text, error, usage, calls = "", None, dict.fromkeys(PRICE, 0), []
+    # The real name would give the answer away.
+    clip = "clip" + Path(case["file"]).suffix if "file" in case else ", ".join(f"clip{k + 1}{Path(f).suffix}" for k, f in enumerate(case["files"]))
+    text, error, usage, calls, listed = "", None, dict.fromkeys(PRICE, 0), [], 0
+    turns, models = 0, 0
     with tempfile.TemporaryDirectory(prefix="vrb-", ignore_cleanup_errors=True) as tmp:
         work = Path(tmp).resolve()
         (work / ".tmp").mkdir()
-        shutil.copy(media / case["file"], work / clip)
+        for k, name in enumerate(case.get("files", [])):
+            shutil.copy(media / name, work / f"clip{k + 1}{Path(name).suffix}")
+        if "file" in case:
+            shutil.copy(media / case["file"], work / clip)
         args, env = command(arm, work, clip, case, out)
         began, log = time.time(), open(path.with_suffix(".jsonl"), "w")
         p = subprocess.Popen(args, cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, text=True, start_new_session=True)
@@ -165,6 +172,8 @@ def trial(arm, case, n, media, out):
             elif kind == "message_end" and m.get("role") == "assistant":
                 for k in usage:
                     usage[k] += m["usage"].get(k, 0)
+                listed += m["usage"]["cost"]["total"]
+                turns, models = turns + 1, models + m.get("durationMs", 0) / 1000
                 text = "".join(c.get("text", "") for c in m["content"] if c["type"] == "text")
                 if m.get("stopReason") == "error":
                     error = "provider: " + str(m.get("errorMessage"))[:300]
@@ -201,9 +210,9 @@ def trial(arm, case, n, media, out):
         print(f"ERROR {arm} {case['id']}: {error[:160]}", flush=True)
         return None
     ok, right, answer = grade(case, "" if error else text)
-    record = dict(arm=arm, id=case["id"], n=n, ok=ok, right=right, answer=answer, error=error, seconds=round(took, 1), calls=len(calls),
+    record = dict(arm=arm, id=case["id"], n=n, ok=ok, right=right, answer=answer, error=error, seconds=round(took, 1), calls=len(calls), turns=turns, model_seconds=round(models, 1),
         images=max((a.get("images", 0) for a in audit), default=None), audio=max((a.get("audio", 0) for a in audit), default=None), usage=usage,
-        cost=None if arm.startswith("gemini") else round(sum(usage[k] * PRICE[k] for k in PRICE) / 1e6, 4), served=served, text=None if ok else text[-500:])
+        cost=None if arm.startswith("gemini") else round(listed, 4) if not BASELINE else round(sum(usage[k] * PRICE[k] for k in PRICE) / 1e6, 4), served=served, text=None if ok else text[-500:])
     path.write_text(json.dumps(record) + "\n")
     print(f"{'ok  ' if ok else 'MISS'} {arm:20} {case['id']:15} {took:5.0f}s {len(calls):2} calls  {json.dumps(answer)}{'  ' + error if error else ''}", flush=True)
     return record
@@ -215,7 +224,7 @@ def report(cases, out, arms):
     for r in [json.loads(p.read_text()) for p in sorted(out.glob("*/*.json"))]:
         data.setdefault(r["arm"], []).append(r)
     old = {}
-    for line in (HERE / "baseline.jsonl").read_text().splitlines():
+    for line in (HERE / "baseline.jsonl").read_text().splitlines() if BASELINE else []:
         r = json.loads(line)
         old.setdefault(r["arm"], []).append(r)
     data = old | data
@@ -253,8 +262,13 @@ def main():
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--cases", type=Path, default=HERE / "cases.json", help="another set, for example private clips")
     p.add_argument("--media", type=Path, default=HERE / "media")
-    p.add_argument("--out", type=Path, default=HERE / "results")
+    p.add_argument("--model", help="another Pi model, for example anthropic/claude-opus-5-6. Its results get their own folder and tables")
+    p.add_argument("--out", type=Path, help="default: results, or results-MODEL")
     a = p.parse_args()
+    global PI_MODEL, BASELINE
+    if a.model and a.model != PI_MODEL:
+        PI_MODEL, BASELINE = a.model, False
+    a.out = a.out or HERE / ("results" if BASELINE else "results-" + PI_MODEL.replace("/", "-"))
     cases, out = json.loads(a.cases.read_text()), a.out.resolve()
     if a.only:
         cases = [c for c in cases if c["id"] in a.only.split(",")]

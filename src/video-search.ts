@@ -587,8 +587,19 @@ function clip(s: Segment, start: number, stop: number): Segment {
 	return { start: inside[0]?.[0] ?? start, end: Math.min(stop, next?.[0] ?? s.end), text: inside.map(w => w[1]).join("").trim(), words: inside };
 }
 
+// Several reads can run at once. One model of each kind at a time saves GPU memory, and lets
+// the next read of the same recording find the index that this one is making.
+function inTurn<A, R>(work: (opts: A) => Promise<R>) {
+	let last: Promise<unknown> = Promise.resolve();
+	return (opts: A) => {
+		const next = last.then(() => work(opts));
+		last = next.catch(() => {});
+		return next;
+	};
+}
+
 const validSegment = (s: Segment) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start && typeof s.text === "string";
-export async function searchVideoSpeech(opts: Search & { stream?: number }): Promise<SpeechResult> {
+export const searchVideoSpeech = inTurn(async (opts: Search & { stream?: number }): Promise<SpeechResult> => {
 	validate(opts);
 	const { start = 0, end, signal, stream = 0, limit = 8 } = opts;
 	if (!Number.isSafeInteger(stream) || stream < 0 || stream > 0x7fffffff) throw new VideoError("Invalid audio stream");
@@ -678,7 +689,7 @@ export async function searchVideoSpeech(opts: Search & { stream?: number }): Pro
 	return { hits: [], totalSegments: 0, backend: "unavailable", cached: false,
 		unavailable: failures.join("; ") || missing.join(" ") ||
 			"Install whisper-cli and set VIDEO_READ_WHISPER_MODEL to a local GGML model, or install faster-whisper." };
-}
+});
 
 const visionSource = `
 import Foundation
@@ -879,12 +890,12 @@ async function ocrBackends(query: string, signal?: AbortSignal) {
 	return out;
 }
 
-// On a miss, spend a bounded time looking at more of the video. Keyframes cost
+// On a miss, or when every occurrence matters (dense), spend a bounded time looking at more of the video. Keyframes cost
 // about 1 ms each to decode, against tens of ms to seek anywhere else.
 const ocrMs = new Map<string, number>(); // Measured cost per frame, by index.
-const deepFrames = 384, deepSeeks = 96, deepMs = 8000;
-async function deepen(ocr: Ocr, opts: Search & { meta: VideoMeta; end: number }, cards: Card[], frameMs: number) {
-	const deadline = performance.now() + deepMs - (ocr.startMs ?? 0);
+const deepFrames = 384, deepSeeks = 96, deepMs = 8000, denseMs = 20_000;
+async function deepen(ocr: Ocr, opts: Search & { meta: VideoMeta; end: number; dense?: boolean }, cards: Card[], frameMs: number, ms: number) {
+	const deadline = performance.now() + ms - (ocr.startMs ?? 0);
 	const { signal, start = 0, end, meta } = opts, file = resolve(opts.file);
 	const { keys } = await packetScan(file, meta, { start, end }, signal).catch(() => { throwIfAborted(signal); return { keys: [] as number[] }; });
 	const count = Math.min(deepFrames, Math.floor(end - start), Math.floor((deadline - performance.now()) / frameMs));
@@ -896,7 +907,7 @@ async function deepen(ocr: Ocr, opts: Search & { meta: VideoMeta; end: number },
 		for (; keys[k] < stop; k++) if (key === undefined || Math.abs(keys[k] - middle) < Math.abs(key - middle)) key = keys[k];
 		if (!near(key ?? middle)) (key === undefined ? gaps : picked).push(key ?? middle);
 	}
-	const n = Math.min(gaps.length, deepSeeks);
+	const n = Math.min(gaps.length, opts.dense ? deepFrames : deepSeeks);
 	const times = picked.concat(Array.from({ length: n }, (_, i) => gaps[Math.floor((i + 0.5) * gaps.length / n)])).sort((a, b) => a - b);
 	return index(ocr, await readTargets(file, meta, times, keys, end, signal), signal);
 }
@@ -906,7 +917,7 @@ async function index(ocr: Ocr, frames: Awaited<ReturnType<typeof extract>>, sign
 	return frames.map((f, i) => ({ pts: f.timestamp, text: texts[i].replace(/\s+/g, " ").trim().slice(0, 16384) }));
 }
 
-export async function searchVideoText(opts: Search & { maxCandidates?: number; meta?: VideoMeta }): Promise<TextResult> {
+export const searchVideoText = inTurn(async (opts: Search & { maxCandidates?: number; meta?: VideoMeta; dense?: boolean }): Promise<TextResult> => {
 	validate(opts);
 	const { signal, maxCandidates = 64, limit = 8 } = opts;
 	let frames: Awaited<ReturnType<typeof extract>> | undefined;
@@ -916,7 +927,7 @@ export async function searchVideoText(opts: Search & { maxCandidates?: number; m
 		unavailable: "Install macOS Command Line Tools for Vision OCR or install tesseract." };
 	const indexes = backends.map(ocr => {
 		const path = (...depth: string[]) => cachePath(opts, ["ocr-v6", "first-playable-video", maxCandidates, ocr.backend, ocr.version, ...depth]);
-		return { ocr, path: path(), deep: path("deep") };
+		return { ocr, path: path(), deep: path(opts.dense ? "dense" : "deep") };
 	});
 	const valid = (c: Card) => Number.isFinite(c.pts) && typeof c.text === "string";
 	const show = (backend: string, cards: Card[], cached: boolean) => ({ hits: textHits(cards, opts.query, limit), indexedFrames: cards.length, backend, cached });
@@ -943,9 +954,9 @@ export async function searchVideoText(opts: Search & { maxCandidates?: number; m
 				save(path, cards);
 			}
 		} catch (err) { throwIfAborted(signal); failure = err; continue; }
-		if (opts.maxCandidates !== undefined || found(cards)) return show(ocr.backend, cards, existing);
+		if (opts.maxCandidates !== undefined || (!opts.dense && found(cards))) return show(ocr.backend, cards, existing);
 		const meta = opts.meta ?? await probeVideo(resolve(opts.file), signal);
-		const more = await deepen(ocr, { ...opts, meta, end: Math.min(opts.end ?? Infinity, meta.duration ?? Infinity) }, cards, ocrMs.get(path) ?? 60)
+		const more = await deepen(ocr, { ...opts, meta, end: Math.min(opts.end ?? Infinity, meta.duration ?? Infinity) }, cards, ocrMs.get(path) ?? 60, opts.dense ? denseMs : deepMs)
 			.catch((): Card[] => { throwIfAborted(signal); return []; }); // Keep the first index, and don't stall again.
 		if (more) {
 			cards = cards.concat(more).sort((a, b) => a.pts - b.pts);
@@ -954,4 +965,4 @@ export async function searchVideoText(opts: Search & { maxCandidates?: number; m
 		return show(ocr.backend, cards, existing && !more?.length);
 	}
 	throw failure;
-}
+});
