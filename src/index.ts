@@ -70,7 +70,7 @@ async function mediaClip(cwd: string, { file, stream = 0 }: VideoArgs) {
 	return { path, identity, stream };
 }
 
-type Media = { blocks: VideoBlock[]; stream: number; images: number; bytes: number; serialized?: string };
+type Media = { blocks: VideoBlock[]; stream: number; images: number; bytes: number; output?: object[] };
 // Keep the full 24 MiB video budget plus serialized receipts and provider envelopes. Steering renews that budget.
 const retainedLimit = 26 * 1024 * 1024;
 
@@ -171,19 +171,20 @@ export default function registerVideoRead(pi: VideoReadHost) {
 			const found = item.type === "function_call_output" && media.get(item.call_id);
 			if (!found) return item;
 			changed = true;
-			// Replay the first request's bytes on retries and later turns, for the prompt cache.
-			if (!found.serialized) {
-				const output = typeof item.output === "string" ? [{ type: "input_text", text: item.output }] : [...item.output];
+			// Replay the first request's parts on retries and later turns, for the prompt cache.
+			if (!found.output) {
+				const output: object[] = typeof item.output === "string" ? [{ type: "input_text", text: item.output }] : [...item.output];
 				for (const part of mediaParts(found, true)) output.push(
 					"text" in part ? { type: "input_text", text: part.text } :
 					"jpeg" in part ? { type: "input_image", image_url: `data:image/jpeg;base64,${part.jpeg}`, detail: "auto" } :
 					{ type: "input_audio", audio_url: `data:audio/ogg;base64,${part.ogg}` });
-				found.serialized = JSON.stringify(output);
-				found.bytes = Buffer.byteLength(found.serialized);
+				found.output = output;
+				found.bytes = Buffer.byteLength(JSON.stringify(output));
 				found.blocks = [];
 				evict(item.call_id, ctx.model);
 			}
-			return { ...item, output: JSON.parse(found.serialized) };
+			// Copies protect the replay from later hooks, but share its media strings.
+			return { ...item, output: found.output.map(part => ({ ...part })) };
 		});
 		if (changed) return { ...payload, input };
 	});
