@@ -123,6 +123,31 @@ A call with only `file` reads all of a clip up to 120 seconds in `both` mode, or
 
 ## Verified benchmarks
 
+### v4.3.0
+
+A speed release. The model can make several reads in one response, and most reads take less time. Local tool time on Linux with a Core i9-14900KF and an RTX 5070 Ti, median of three runs:
+
+| Read | v4.2 | v4.3 |
+|---|---|---|
+| 56 s clip, frames and sound | 0.29 s | 0.14 s |
+| Storyboard of a short clip | 0.58 s | 0.26 s |
+| Events, 10 minutes at 1440p | 2.7 s | 1.7 s |
+| Events, one hour at 720p | 4.7 s | 1.0 s |
+| Text search, phrase found | 4.5 s | 1.8 s |
+| Text search, phrase absent | 9.5 s | 3.6 s |
+| Speech search, 45 minutes | 6.6 s | 4.3 s |
+
+On an M4 Max, 24 frames from 8 seconds of 4K HEVC went from 2.6 to 0.6 s. MPEG-TS and GIF reads didn't get faster. 4K reads use more memory than before, up to about 1.3 GB for the 4K HEVC clip we measured. A repeated text search takes about 0.08 s instead of a few milliseconds, because hits now come with pictures.
+
+On our [36 generated clips](bench/README.md):
+
+| Model | v4.2 | v4.3 | Time per question |
+|---|---|---|---|
+| GPT-6.3 Astra, one trial | 36/36 | 36/36 | 30 → 17 s median, on different days |
+| Claude Opus 5.6, two trials, run together | 64/72 | 66/72 | 18.7 → 12.1 s mean |
+
+These clips guided development, so read the scores as a regression check. The runs used builds from before the final review, which fixed 14 bugs.
+
 ### v4.2.0
 
 Against v4.1 on two public benchmark samples, both versions running at the same time with GPT-6.3 Astra High:

@@ -61,6 +61,7 @@ One trial per clip and system. `report` prints your own runs beside these, which
 
 | System | Correct | Median time | Tool calls | Cost per question* |
 |---|---|---|---|---|
+| `video_read@v4.3.0`§ | 36/36 | 17 s | 3.5 | $0.07 |
 | `video_read@v4.2.0`† | 36/36 | 30 s | 4.3 | $0.08 |
 | `shell` | 36/36 | 30 s | 7.8 | $0.18 |
 | `claude-video` | 36/36 | 49 s | 8.1 | $0.16 |
@@ -74,6 +75,8 @@ One trial per clip and system. `report` prints your own runs beside these, which
 
 † Run on 22 December. **This row isn't a fair test of v4.2.0.** Its changes were made after seeing which clips `db47bdc` missed or was slow on, and two HDR clips were used to correct its colors. We tuned the search for brief changes on separate practice clips, not on these. The other rows are first attempts.
 
+§ Run on 23 December, on the last build before review fixes. These clips had guided its development, so read it as a regression check. Run on a different day from v4.2.0, so part of the time difference can be the service.
+
 ‡ Also run on 22 December. Its cost includes Codex's own instructions, which the other rows don't have.
 
 **Where others beat `video_read@db47bdc`**, each since addressed in v4.2.0 except the last
@@ -83,7 +86,7 @@ One trial per clip and system. `report` prints your own runs beside these, which
 - `flash_toast`, `flash_beacon`: it got both right, but took 98 s and 127 s against 30 s and 27 s for `shell`. Nothing in the tool points at a brief silent change in the picture, so the model searches by trial and error. `shell` compares frames in a few lines of Python. claude-real-video's list of changed frames held the toast on the first call.
 - `count_jacks`, `order_kitchen`: also correct, but two to three times as slow as `shell`.
 
-**Where it leads.** `db47bdc` has the lowest cost and time, at about half of `shell`'s calls and cost. It measured all three sound offsets exactly in 3 calls, where `crv` got one, and `uniform` and `gemini` none.
+**Where it leads.** Among the first attempts, `db47bdc` has the lowest time, at about half of `shell`'s calls and cost. It measured all three sound offsets exactly in 3 calls, where `crv` got one, and `uniform` and `gemini` none.
 
 **Read the losses with care**
 
