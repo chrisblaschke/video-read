@@ -201,7 +201,7 @@ export async function briefChanges(path: string, meta: VideoMeta, opts: Range & 
 	const at = input();
 	memory.grow(Math.max(0, Math.ceil((at + total * cells - memory.buffer.byteLength) / 65536)));
 	const pictures = new Uint8Array(memory.buffer, at, total * cells);
-	const count = await smallFrames(path, meta, start, rate, pictures, signal);
+	const { count, before } = await smallFrames(path, meta, start, rate, pictures, signal);
 	let rested = performance.now();
 	// Keep the host responsive: a long range takes about 0.2 s in steps of about 1 ms.
 	async function rest() {
@@ -220,19 +220,19 @@ export async function briefChanges(path: string, meta: VideoMeta, opts: Range & 
 	const ranked = Array.from(scores, (score, i) => ({ time: start + i / rate, score })).filter(m => m.score > 1.2).sort((a,b) => b.score - a.score || a.time - b.time);
 	// On a slow decode, report how far it got.
 	const changes = pickDistinct(ranked, opts.limit ?? 10, (a,b) => Math.abs(a.time - b.time) < 3);
-	// Each compared picture is the last one before the middle of the next step, not always the one on screen at its time.
+	// Name the picture that was compared, not the one on screen at that step's time.
 	const clock = videoClock(meta), { pts } = changes.length ? await packets(path, meta, signal).catch(() => { throwIfAborted(signal); return { pts: [] as number[] }; }) : { pts: [] as number[] };
 	const shown = changes.map(({ time }) => {
-		const before = clock.boundary(time + 0.5 / rate);
+		const next = before(Math.round((time - start) * rate));
 		let last = -Infinity;
-		for (let i = 0; i < pts.length; i++) if (pts[i] < before && pts[i] > last) last = pts[i];
+		for (let i = 0; i < pts.length; i++) if (pts[i] < next && pts[i] > last) last = pts[i];
 		return last > -Infinity ? Math.max(start, clock.seconds(last)) : time;
 	});
 	return { scannedTo: Math.min(end, start + count / rate), changes, shown };
 }
 
 // Decode the range in parallel parts, each on the same clock as one long pass.
-// Returns how many pictures were read without a gap before the time ran out.
+// Returns how many pictures were read without a gap before the time ran out, and the timestamp that ends each one's step.
 async function smallFrames(path: string, meta: VideoMeta, start: number, rate: number, pictures: Uint8Array, signal?: AbortSignal) {
 	const total = pictures.length / cells, span = total / rate, deadline = performance.now() + 20_000, clock = videoClock(meta);
 	// As much CPU as a sparse read takes. Every decoder holds a dozen pictures, so 4K gets fewer of them.
@@ -268,11 +268,18 @@ async function smallFrames(path: string, meta: VideoMeta, start: number, rate: n
 	const skip = cost > 120 && meta.fps && meta.fps >= 4 * rate ? ["-skip_frame", "noref"] : [];
 	const accelerated = hardware(meta), failure = "Cannot compare video frames";
 	let failed: unknown;
+	const seeks: number[] = [];
+	// FFmpeg rounds a seek to the stream's clock, and each step takes the last picture before its middle.
+	function before(i: number) {
+		const seek = seeks[edges.findLastIndex(edge => edge <= i)], origin = clock.boundary(0);
+		return Math.ceil(origin + Math.round(seek * clock.ticks) + (start - seek + (i + 0.5) / rate) * clock.ticks - 1e-6);
+	}
 	const read = await videoPool(parts, workers, signal, async (part, stop) => {
 		const first = edges[part], count = edges[part + 1] - first, from = start + first / rate;
 		// Without an index, a seek can land after the keyframe: start early and drop the extra.
 		const key = keys.findLast(k => k.time <= from)?.time ?? from - 30;
 		const lead = meta.preroll ? Math.floor(Math.min(from, from - key + meta.preroll) * rate) / rate : 0;
+		seeks[part] = from - lead;
 		try {
 			// Frames before the seek point show what is still on screen when the part starts.
 			const decode = (extra: string[]) => decoding(meta, () => runVideoTool("ffmpeg", ["-nostdin", "-filter_threads", "1", ...videoInput, ...extra, "-threads", threads, ...skip, "-noaccurate_seek", "-ss", ffmpegTime(from - lead),
@@ -294,16 +301,16 @@ async function smallFrames(path: string, meta: VideoMeta, start: number, rate: n
 		}
 	}, 30_000);
 	const last = read.findLastIndex(n => n > 0);
-	if (last < 0) { if (failed) throw failed; return 0; }
+	if (last < 0) { if (failed) throw failed; return { count: 0, before }; }
 	const late = performance.now() > deadline - 10;
 	for (let part = 0; part < last; part++) {
 		const stop = edges[part] + read[part];
 		if (stop === edges[part + 1]) continue;
-		if (late || !stop) return stop;
+		if (late || !stop) return { count: stop, before };
 		// Damage: the last good picture stays on screen, as in one long pass.
 		for (let i = stop; i < edges[part + 1]; i++) pictures.copyWithin(i * cells, (stop - 1) * cells, stop * cells);
 	}
-	return edges[last] + read[last];
+	return { count: edges[last] + read[last], before };
 }
 
 type Compare = { memory: WebAssembly.Memory; input(): number; output(): number;

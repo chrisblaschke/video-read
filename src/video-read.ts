@@ -248,7 +248,7 @@ const together = gate(3);
 
 // One reader per user request. Only successful reads consume budgets or hide metadata on the next call.
 export function videoReader() {
-	const sources = new Map<string, { identity: string; meta: VideoMeta; shown: boolean }>();
+	const sources = new Map<string, { identity: string; meta: VideoMeta; shown: number }>();
 	let framesLeft = 576, sheetsLeft = 24, bytesLeft = requestBytes;
 	// rawAudio: false drops the encoded sound but keeps its spans, for callers that send a transcript instead.
 	// pictures: false leaves them out of search and events, for callers that can't see.
@@ -256,7 +256,7 @@ export function videoReader() {
 		throwIfAborted(signal);
 		const cached = sources.get(path);
 		if (cached && cached.identity !== identity) throw new VideoError("Recording changed during inspection. Start a new request.");
-		const source = cached ?? { identity, meta: await probeVideo(path, signal, likelySeeks(args)), shown: false };
+		const source = cached ?? { identity, meta: await probeVideo(path, signal, likelySeeks(args)), shown: 0 };
 		sources.set(path, source);
 		const { meta } = source;
 		const { stream = 0 } = args;
@@ -297,7 +297,7 @@ export function videoReader() {
 		function finish(message: string, blocks?: VideoBlock[]): Result {
 			throwIfAborted(signal);
 			const receipt = prefix + message;
-			const media = blocks?.some(b => b.audio || b.frames.length || b.sheet), shown = source.shown;
+			const media = blocks?.some(b => b.audio || b.frames.length || b.sheet);
 			let frames = 0, sheets = 0;
 			if (media && blocks) {
 				charge(receiptBytes(message));
@@ -310,10 +310,13 @@ export function videoReader() {
 				sheetsLeft -= sheets;
 				bytesLeft -= bytes;
 			}
-			source.shown = true;
+			source.shown++;
+			let undone = false;
 			return { receipt: `${receipt}\nbudget left: ${framesLeft} frames, ${sheetsLeft} sheets, ${(bytesLeft/MiB).toFixed(2)} MiB`, blocks: media ? blocks : undefined, transcript, undo() {
+				if (undone) return;
+				undone = true;
 				transcript?.cancel();
-				source.shown = shown;
+				source.shown--;
 				if (!media) return;
 				framesLeft += frames;
 				sheetsLeft += sheets;

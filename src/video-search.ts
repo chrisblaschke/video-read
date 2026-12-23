@@ -1313,7 +1313,7 @@ export const searchVideoText = inTurn(async (opts: Search & { maxCandidates?: nu
 		unavailable: "Install macOS Command Line Tools for Vision OCR or install tesseract." };
 	const indexes = backends.map(ocr => {
 		const path = (...depth: string[]) => cachePath(opts, ["ocr-v6", "first-playable-video", maxCandidates, ocr.backend, ocr.version, ...depth]);
-		return { ocr, path: path(), deep: path(opts.dense ? "dense" : "deep") };
+		return { ocr, path: path(), deep: path(opts.dense ? "dense-2" : "deep-2") };
 	});
 	const valid = (c: Card) => Number.isFinite(c.pts) && typeof c.text === "string";
 	const show = (backend: string, cards: Card[], cached: boolean) => ({ hits: textHits(cards, opts.query, limit, opts.dense), indexedFrames: cards.length, backend, cached });
