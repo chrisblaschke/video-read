@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { ffmpegTime } from "./media-audio.ts";
 
 export interface VideoMeta {
-	duration: number | null; fps: number | null; width: number; height: number;
+	duration: number | null; fps: number | null; width: number; height: number; codec?: string; pixels?: string;
 	audioStreams: number; streamIndex: number; rotation: number; normalizePixels: boolean;
 	origin: number; timeBase: string;
 	matrix?: "bt709" | "bt2020nc"; // Assumed for untagged YUV, which FFmpeg would read as BT.601.
@@ -28,6 +28,18 @@ export interface FrameOptions {
 }
 
 export const videoWorkers = Math.min(10, Math.max(6, cpus().length - 2));
+// A 4K decoder can hold 400 MB, so few run at once in this process, however many reads there are.
+const largeDecoders = 4, large = (meta: VideoMeta) => meta.width * meta.height > 6e6;
+let running = 0;
+const waiting: (() => void)[] = [];
+async function oneOfFew<T>(work: () => Promise<T>) {
+	if (running < largeDecoders) running++;
+	else await new Promise<void>(go => waiting.push(go)); // Takes over the place of the one that ends.
+	try { return await work(); } finally {
+		const next = waiting.shift();
+		if (next) next(); else running--;
+	}
+}
 export const jpegEncoder = ["-c:v", "mjpeg", "-pix_fmt", "yuvj444p", "-q:v", "6"];
 const maxPixels = 8192 * 4320;
 export const videoInput = [
@@ -35,6 +47,11 @@ export const videoInput = [
 	"-max_alloc", "268435456", "-max_pixels", String(maxPixels), "-max_streams", "64",
 	"-probesize", "8388608", "-analyzeduration", "5000000", "-threads", "2",
 ];
+
+// Apple's HEVC decoder returns the same pixels as FFmpeg's, but gives up on damage that FFmpeg can read past,
+// so callers retry in software. Only 4K repays its slow start. H.264, VP9 and most AV1 reads are faster in software.
+export const hardware = (meta: VideoMeta) => process.platform === "darwin" && meta.codec === "hevc" &&
+	/^yuv420p(10le)?$/.test(meta.pixels ?? "") && meta.width * meta.height > 6e6 ? ["-hwaccel", "videotoolbox"] : [];
 
 const decodeFailure = "Cannot decode video frames (requires FFmpeg 6+)";
 export { cancelled };
@@ -72,7 +89,7 @@ export function runVideoTool(tool: "ffprobe" | "ffmpeg", args: string[], signal?
 }
 
 interface Stream {
-	index: number; codec_type: string; codec_name: string; width: number; height: number;
+	index: number; codec_type: string; codec_name: string; pix_fmt?: string; width: number; height: number;
 	avg_frame_rate: string; r_frame_rate: string; field_order?: string; sample_aspect_ratio?: string; time_base: string;
 	start_pts?: number; start_time?: string; color_space?: string; color_transfer?: string;
 	disposition?: { attached_pic?: number; timed_thumbnails?: number; still_image?: number };
@@ -115,7 +132,7 @@ const probed = new Map<string, VideoMeta>(); // A later request often reads the 
 async function probe(path: string, signal: AbortSignal | undefined, seeks: number[]) {
 	const early = seeks.length ? findLandings(path, "v:0", 0, seeks, signal).catch(() => []) : [];
 	const { stdout } = await runVideoTool("ffprobe", [...videoInput, "-show_entries", [
-		"format=format_name,start_time,duration,bit_rate", "stream=index,codec_type,codec_name,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,field_order,time_base,start_time,start_pts,color_space,color_transfer",
+		"format=format_name,start_time,duration,bit_rate", "stream=index,codec_type,codec_name,pix_fmt,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,field_order,time_base,start_time,start_pts,color_space,color_transfer",
 		"stream_disposition=attached_pic,timed_thumbnails,still_image", "stream_side_data=rotation",
 	].join(":"), "-of", "json", "-i", path], signal);
 	let info: { streams: Stream[]; format: { format_name: string; start_time?: string; duration?: string; bit_rate?: string } };
@@ -149,7 +166,7 @@ async function probe(path: string, signal: AbortSignal | undefined, seeks: numbe
 		width: swap ? height : displayWidth, height: swap ? displayWidth : height, normalizePixels: displayWidth !== width,
 		fps: Number.isFinite(fps) && fps > 0 ? fps : null,
 		audioStreams: streams.filter(s => s.codec_type === "audio").length,
-		streamIndex: video.index, rotation, origin, timeBase, hdr,
+		codec: video.codec_name, pixels: video.pix_fmt, streamIndex: video.index, rotation, origin, timeBase, hdr,
 		matrix: tagged ? undefined : hdr ? "bt2020nc" : width >= 1280 || height > 576 ? "bt709" : undefined,
 		interlaced: /^(tt|bb|tb|bt)$/.test(video.field_order ?? ""),
 		constantRate: Math.abs(ratio(video.r_frame_rate) / fps - 1) < 0.01,
@@ -294,8 +311,7 @@ async function landingsFor(path: string, meta: VideoMeta, targets: number[], sig
 async function readTargets(path: string, meta: VideoMeta, targets: number[], end: number,
 	opts: Display & { maxBytes?: number; horizon?: number }, signal?: AbortSignal, { rgb, strict, every }: { rgb?: Size; strict?: boolean; every?: number } = {}) {
 	const { horizon = 60 } = opts;
-	// Every 4K decoder can hold 400 MB.
-	const workers = Math.min(opts.workers ?? videoWorkers, Math.max(2, Math.floor(6e7 / (meta.width * meta.height))));
+	const workers = large(meta) ? Math.min(opts.workers ?? largeDecoders, largeDecoders) : opts.workers ?? videoWorkers;
 	let maxBytes = opts.maxBytes ?? Infinity;
 	if (!targets.length) return [];
 	const landings = await landingsFor(path, meta, targets, signal), { seconds } = videoClock(meta);
@@ -451,7 +467,10 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 		// FFmpeg autorotates before user filters. Normalize anamorphic sources
 		// to the same square-pixel coordinates as the model's display crop.
 		// A stream may also change size midway.
-		`scale=${meta.width}:${meta.height}`, "setsar=1",
+		`scale=${meta.width}:${meta.height}`,
+		// Hardware frames interleave the two color planes, and cropping those shifts the color. Convert here:
+		// before the scale, FFmpeg would convert every frame it decodes.
+		...(hardware(meta).length ? [`format=${meta.pixels}`] : []), "setsar=1",
 		`crop=${width}:${height}:${x}:${y}:exact=1`,
 		`scale=${rgb?.width ?? scaled(width)}:${rgb?.height ?? scaled(height)}` + (meta.hdr ? "" : ":out_color_matrix=bt601"),
 		...(meta.hdr ? toneMap(meta.hdr) : []), "setsar=1",
@@ -472,25 +491,31 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 	}
 
 	async function decodeRun(last: number, seek: number, filters: string[], count: number) {
-		const decode = (extra: string[]) => runVideoTool("ffmpeg", [
-			"-nostdin", "-xerror", ...extra, "-copyts", "-reinit_filter", "0", "-filter_threads", threads > 2 ? "2" : "1", ...videoInput,
-			// 8K frames are 100 MB each.
-			...(meta.width * meta.height > 9e6 ? [] : ["-threads", String(threads)]),
-			// Not -discard: dropping packets before the decoder shifts keyframe times when there are B-frames.
-			...(keys ? ["-skip_frame", "nokey"] : []), ...(seek ? ["-ss", ffmpegTime(seek)] : []),
-			// A known landing can lie before the seek time. Keep the frames in between.
-			...(landing ? ["-noaccurate_seek"] : []), "-t", ffmpegTime(end - (landing ? Math.min(seek, seconds(landing.key)) : seek) + 1), "-i", path,
-			"-map", `0:${meta.streamIndex}`, "-vf", filters.join(","), "-frames:v", String(count),
-			"-fps_mode", "passthrough", "-enc_time_base", meta.timeBase, "-threads", "1",
-			...(rgb ? ["-c:v", "rawvideo", "-pix_fmt", "rgb24"] : jpegEncoder),
-			...packetIndex, "-f", rgb ? "rawvideo" : "image2pipe", "pipe:1",
-		], signal, keys || rgb ? { maxBuffer: 64 * 1024 * 1024 } : {});
+		const decode = (extra: string[]) => {
+			const run = () => runVideoTool("ffmpeg", [
+				"-nostdin", "-xerror", ...extra, "-copyts", "-reinit_filter", "0", "-filter_threads", threads > 2 ? "2" : "1", ...videoInput,
+				// 8K frames are 100 MB each.
+				...(meta.width * meta.height > 9e6 ? [] : ["-threads", String(threads)]),
+				// Not -discard: dropping packets before the decoder shifts keyframe times when there are B-frames.
+				...(keys ? ["-skip_frame", "nokey"] : []), ...(seek ? ["-ss", ffmpegTime(seek)] : []),
+				// A known landing can lie before the seek time. Keep the frames in between.
+				...(landing ? ["-noaccurate_seek"] : []), "-t", ffmpegTime(end - (landing ? Math.min(seek, seconds(landing.key)) : seek) + 1), "-i", path,
+				"-map", `0:${meta.streamIndex}`, "-vf", filters.join(","), "-frames:v", String(count),
+				"-fps_mode", "passthrough", "-enc_time_base", meta.timeBase, "-threads", "1",
+				...(rgb ? ["-c:v", "rawvideo", "-pix_fmt", "rgb24"] : jpegEncoder),
+				...packetIndex, "-f", rgb ? "rawvideo" : "image2pipe", "pipe:1",
+			], signal, keys || rgb ? { maxBuffer: 64 * 1024 * 1024 } : {});
+			return large(meta) ? oneOfFew(run) : run();
+		};
 		// A cut-off recording ends in a partial packet. Drop it and retry, still failing on
 		// decoder errors: concealed damage and encrypted video look like real pictures.
-		const { stdout, stderr } = await decode([]).catch(error => {
+		const retry = (extra: string[]) => (error: Error) => {
 			if (signal?.aborted || error.message !== decodeFailure) throw error;
-			return decode(["-fflags", "+discardcorrupt"]);
-		});
+			return decode(extra);
+		};
+		const accelerated = hardware(meta);
+		const { stdout, stderr } = await (accelerated.length ? decode(accelerated).catch(retry([])) : decode([]))
+			.catch(retry(["-fflags", "+discardcorrupt"]));
 		return splitPackets(stdout, stderr, rgb && rgb.width * rgb.height * 3).map(({ pts, base, data }) => {
 			if (base !== meta.timeBase || pts <= last || pts >= stop) throw new VideoError("Invalid video packet index");
 			last = pts;

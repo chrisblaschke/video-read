@@ -4,7 +4,8 @@ import {
 	appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
 	symlinkSync, truncateSync, utimesSync, writeFileSync,
 } from "node:fs";
-import { availableParallelism, homedir, tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+import os, { availableParallelism, homedir, tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { searchVideoSpeech, searchVideoText, sentences, similar, speechDigest } from "../src/video-search.ts";
@@ -202,15 +203,27 @@ test("OCR shards retain blank pages and reject incomplete output without caching
 	assert.deepEqual(readdirSync(cache).sort(), before);
 });
 
-test("cold Vision primes a single image before four ordered shards", async t => {
-	const { dir, file, mock, media, cache } = sandbox(t);
-	media();
+// Pretend to be a Mac with this Darwin version. swiftc "compiles" to a mock named after the program.
+function mac(t: TestContext, mock: (name: string, body: string) => void, darwin: string) {
 	const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
 	Object.defineProperty(process, "platform", { value: "darwin" });
-	t.after(() => { Object.defineProperty(process, "platform", descriptor); });
+	const release = t.mock.method(os, "release", () => darwin);
+	syncBuiltinESMExports();
+	t.after(() => {
+		Object.defineProperty(process, "platform", descriptor);
+		release.mock.restore();
+		syncBuiltinESMExports();
+	});
 	mock("xcode-select", "process.stdin.resume()");
-	mock("swiftc", `process.stdin.resume(); fs.copyFileSync(process.env.HOME+"/vision", process.argv.at(-1));`);
-	mock("vision", `
+	// macOS drops its compiled models when this name changes, so the copy fails for any other.
+	mock("swiftc", `process.stdin.resume(); const out = process.argv.at(-1); fs.copyFileSync(process.env.HOME+"/"+require("node:path").basename(out), out);`);
+}
+
+test("cold Vision primes a single image before four ordered shards on macOS 14", async t => {
+	const { dir, file, mock, media, cache } = sandbox(t);
+	media();
+	mac(t, mock, "23.6.0");
+	mock("video-read-ocr", `
 	const home = process.env.HOME, input = fs.readFileSync(0, "utf8").trim().split("\\n");
 	if (!fs.existsSync(home+"/warm")) {
 		if (input.length !== 1) process.exit(1);
@@ -631,6 +644,30 @@ test("Mac Whisper probes audible range PCM once, routes by confidence and invali
 	}
 });
 
+test("macOS 26 uses Apple speech for English and Whisper for the rest, or when Apple speech fails", async t => {
+	const { dir, file, mock, media } = sandbox(t);
+	media();
+	mac(t, mock, "25.0.0");
+	delete process.env.VIDEO_READ_WHISPER_MODEL;
+	const models = join(dir, ".cache/whisper"), turbo = join(models, "ggml-large-v3-turbo-q5_0.bin");
+	mkdirSync(models, { recursive: true });
+	writeFileSync(join(models, "ggml-base.en.bin"), "base");
+	const apple = 'console.log(JSON.stringify([[0.5,0.9,"Dock"],[0.9,1.4," seven."]]))';
+	for (const [language, body, backend] of [["en", apple, "apple-speech"], ["de", apple, "whisper-cli"], ["en", "process.exit(3)", "whisper-cli"]]) {
+		rmSync(join(dir, `video-read-cache-${process.getuid?.() ?? "user"}`), { recursive: true, force: true });
+		mock("video-read-speech", body);
+		mock("whisper-cli", `if (process.argv.includes("-dl")) console.error("auto-detected language: ${language} (p = 0.99)"); else { ${asr} }`);
+		writeFileSync(turbo, "turbo");
+		const result = await searchVideoSpeech({ file, query: "*", stream: 1 });
+		assert.equal(result.backend, backend);
+		if (backend !== "apple-speech") continue;
+		assert.equal(result.segments![0].text, "Dock seven.");
+		// Word times let a cached transcript answer a narrower range.
+		const slice = await searchVideoSpeech({ file, query: "*", stream: 1, start: 0.8, end: 2 });
+		assert.deepEqual([slice.cached, slice.segments![0].text], [true, "seven."]);
+	}
+});
+
 test("Mac Whisper recognizes synthetic English and German with local base.en and turbo-q5", {
 	skip: process.platform !== "darwin",
 }, async t => {
@@ -663,13 +700,14 @@ test("Mac Whisper recognizes synthetic English and German with local base.en and
 		const file = join(dir, voice + ".aiff");
 		execFileSync("say", ["-v", voice, "-o", file, line]);
 		const result = await searchVideoSpeech({ file, query: "*" });
-		assert.equal(calls.at(-1), expected);
+		if (result.backend === "apple-speech") assert.equal(voice, "Samantha"); // macOS 26 and later
+		else assert.equal(calls.at(-1), expected);
 		assert.match(result.digest!, phrase);
 	}
-	const file = join(dir, "blank.wav");
+	const file = join(dir, "blank.wav"), before = calls.length;
 	execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=4", file]);
 	assert.match((await searchVideoSpeech({ file, query: "*" })).note!, /No intelligible speech/);
-	assert.equal(calls.length, 2);
+	assert.equal(calls.length, before);
 });
 
 test("Mac Whisper merges four overlapped PCM chunks on the file clock without repeating seam words", {

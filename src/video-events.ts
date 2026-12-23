@@ -1,7 +1,7 @@
 // Packet size reflects the encoder as well as motion; these are leads, not labels.
 import { throwIfAborted, VideoError } from "./errors.ts";
 import { ffmpegTime } from "./media-audio.ts";
-import { cancelled, runVideoTool, videoClock, videoInput, type VideoMeta } from "./video-frames.ts";
+import { cancelled, hardware, runVideoTool, videoClock, videoInput, type VideoMeta } from "./video-frames.ts";
 
 type Span = { start: number; end: number };
 type Range = Partial<Span>;
@@ -83,10 +83,16 @@ export async function briefChanges(path: string, meta: VideoMeta, opts: Range & 
 	// Without an index, a seek can land between keyframes: start early and drop the extra.
 	const lead = meta.preroll ? Math.min(start, 30) : 0;
 	const rate = Math.min(5, 9000 / span), cells = grid.width * grid.height * 3 / 2;
-	const { stdout: decoded } = await runVideoTool("ffmpeg", ["-nostdin", ...videoInput, ...(meta.width * meta.height > 9e6 ? [] : ["-threads", "8"]), "-ss", ffmpegTime(start - lead), "-t", ffmpegTime(span + lead),
+	const failure = "Cannot compare video frames", decode = (extra: string[]) => runVideoTool("ffmpeg", ["-nostdin", ...videoInput, ...extra, ...(meta.width * meta.height > 9e6 ? [] : ["-threads", "8"]), "-ss", ffmpegTime(start - lead), "-t", ffmpegTime(span + lead),
 		"-i", path, "-map", `0:${meta.streamIndex}`, "-vf", `fps=${rate}:start_time=0,scale=${grid.width}:${grid.height}:flags=area,format=yuv420p`,
 		"-frames:v", String(Math.ceil((span + lead) * rate) + 1), "-f", "rawvideo", "pipe:1"], signal,
-		{ maxBuffer: (Math.ceil((span + lead) * rate) + 2) * cells, timeout: 20_000, partial: true, failure: "Cannot compare video frames" });
+		{ maxBuffer: (Math.ceil((span + lead) * rate) + 2) * cells, timeout: 20_000, partial: true, failure });
+	const accelerated = hardware(meta);
+	// Strict only in hardware, which drops damaged frames that software can still show.
+	const { stdout: decoded } = accelerated.length ? await decode(["-xerror", ...accelerated]).catch(error => {
+		if (signal?.aborted || error.message !== failure) throw error;
+		return decode([]);
+	}) : await decode([]);
 	const stdout = decoded.subarray(Math.round(lead * rate) * cells);
 	const count = Math.floor(stdout.length / cells), scores = new Float32Array(count);
 	let rested = performance.now();
