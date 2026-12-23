@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import { ffmpegTime } from "./media-audio.ts";
 
 export interface VideoMeta {
-	duration: number | null; fps: number | null; width: number; height: number;
+	duration: number | null; fps: number | null; width: number; height: number; codec?: string; pixels?: string;
 	audioStreams: number; streamIndex: number; rotation: number; normalizePixels: boolean;
 	origin: number; timeBase: string;
 	matrix?: "bt709" | "bt2020nc"; // Assumed for untagged YUV, which FFmpeg would read as BT.601.
@@ -29,6 +29,11 @@ export const videoInput = [
 	"-max_alloc", "268435456", "-max_pixels", String(maxPixels), "-max_streams", "64",
 	"-probesize", "8388608", "-analyzeduration", "5000000", "-threads", "2",
 ];
+
+// Apple's HEVC decoder returns the same pixels as FFmpeg's, but gives up on damage that FFmpeg can read past,
+// so callers retry in software. Only 4K repays its slow start. H.264, VP9 and most AV1 reads are faster in software.
+export const hardware = (meta: VideoMeta) => process.platform === "darwin" && meta.codec === "hevc" &&
+	/^yuv420p(10le)?$/.test(meta.pixels ?? "") && meta.width * meta.height > 6e6 ? ["-hwaccel", "videotoolbox"] : [];
 
 const decodeFailure = "Cannot decode video frames (requires FFmpeg 6+)";
 export { cancelled };
@@ -65,7 +70,7 @@ export function runVideoTool(tool: "ffprobe" | "ffmpeg", args: string[], signal?
 }
 
 interface Stream {
-	index: number; codec_type: string; width: number; height: number;
+	index: number; codec_type: string; codec_name?: string; pix_fmt?: string; width: number; height: number;
 	avg_frame_rate: string; r_frame_rate: string; field_order?: string; sample_aspect_ratio?: string; time_base: string;
 	start_pts?: number; start_time?: string; color_space?: string; color_transfer?: string;
 	disposition?: { attached_pic?: number; timed_thumbnails?: number; still_image?: number };
@@ -79,7 +84,7 @@ function ratio(value: string) {
 
 export async function probeVideo(path: string, signal?: AbortSignal): Promise<VideoMeta> {
 	const { stdout } = await runVideoTool("ffprobe", [...videoInput, "-show_entries", [
-		"format=format_name,start_time,duration", "stream=index,codec_type,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,field_order,time_base,start_time,start_pts,color_space,color_transfer",
+		"format=format_name,start_time,duration", "stream=index,codec_type,codec_name,pix_fmt,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,field_order,time_base,start_time,start_pts,color_space,color_transfer",
 		"stream_disposition=attached_pic,timed_thumbnails,still_image", "stream_side_data=rotation",
 	].join(":"), "-of", "json", "-i", path], signal);
 	let info: { streams: Stream[]; format: { format_name: string; start_time?: string; duration?: string } };
@@ -113,7 +118,7 @@ export async function probeVideo(path: string, signal?: AbortSignal): Promise<Vi
 		width: swap ? height : displayWidth, height: swap ? displayWidth : height, normalizePixels: displayWidth !== width,
 		fps: Number.isFinite(fps) && fps > 0 ? fps : null,
 		audioStreams: streams.filter(s => s.codec_type === "audio").length,
-		streamIndex: video.index, rotation, origin, timeBase, hdr,
+		codec: video.codec_name, pixels: video.pix_fmt, streamIndex: video.index, rotation, origin, timeBase, hdr,
 		matrix: tagged ? undefined : hdr ? "bt2020nc" : width >= 1280 || height > 576 ? "bt709" : undefined,
 		interlaced: /^(tt|bb|tb|bt)$/.test(video.field_order ?? ""),
 		constantRate: Math.abs(ratio(video.r_frame_rate) / fps - 1) < 0.01,
@@ -327,7 +332,10 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 		// FFmpeg autorotates before user filters. Normalize anamorphic sources
 		// to the same square-pixel coordinates as the model's display crop.
 		// A stream may also change size midway.
-		`scale=${meta.width}:${meta.height}`, "setsar=1",
+		`scale=${meta.width}:${meta.height}`,
+		// Hardware frames interleave the two color planes, and cropping those shifts the color. Convert here:
+		// before the scale, FFmpeg would convert every frame it decodes.
+		...(hardware(meta).length ? [`format=${meta.pixels}`] : []), "setsar=1",
 		`crop=${width}:${height}:${x}:${y}:exact=1`,
 		`scale=${rgb?.width ?? scaled(width)}:${rgb?.height ?? scaled(height)}` + (meta.hdr ? "" : ":out_color_matrix=bt601"),
 		...(meta.hdr ? toneMap(meta.hdr) : []), "setsar=1",
@@ -362,10 +370,13 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 		], signal, keys ? { maxBuffer: 64 * 1024 * 1024 } : {});
 		// A cut-off recording ends in a partial packet. Drop it and retry, still failing on
 		// decoder errors: concealed damage and encrypted video look like real pictures.
-		const { stdout, stderr } = await decode([]).catch(error => {
+		const retry = (extra: string[]) => (error: Error) => {
 			if (signal?.aborted || error.message !== decodeFailure) throw error;
-			return decode(["-fflags", "+discardcorrupt"]);
-		});
+			return decode(extra);
+		};
+		const accelerated = hardware(meta);
+		const { stdout, stderr } = await (accelerated.length ? decode(accelerated).catch(retry([])) : decode([]))
+			.catch(retry(["-fflags", "+discardcorrupt"]));
 		const frames: (Picture & { pts: number })[] = [];
 		let offset = 0;
 		for (const line of stderr.toString().split("\n")) {
