@@ -43,7 +43,9 @@ def psnr(a, b):
 
 def compare(old, new, dirs):
     """One verdict per call, with the details behind anything but `same`."""
-    if (old.get("error"), old.get("receipt")) != (new.get("error"), new.get("receipt")):
+    # The budget line says how much is left, which media sizes and limits decide.
+    text = lambda call: "\n".join(l for l in (call.get("receipt") or "").split("\n") if not l.startswith("budget left"))
+    if (old.get("error"), text(old)) != (new.get("error"), text(new)):
         return "TEXT", f"  - {old.get('error') or old['receipt']}\n  + {new.get('error') or new['receipt']}"
     if old["media"] == new["media"]:
         return "same", ""
