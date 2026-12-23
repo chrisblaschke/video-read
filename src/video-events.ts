@@ -196,7 +196,7 @@ const grid = { width: 128, height: 72 }, cells = grid.width * grid.height * 3 / 
 export async function briefChanges(path: string, meta: VideoMeta, opts: Range & { limit?: number }, signal?: AbortSignal) {
 	const { start, end } = interval(meta, opts, signal), span = end - start;
 	if (span > maxChangeSpan) throw new VideoError("Choose a picture change window up to one hour");
-	const rate = Math.min(5, 9000 / span), total = Math.max(1, Math.round(span * rate));
+	const rate = Math.min(5, 9000 / span), total = Math.max(1, Math.ceil(span * rate - 1e-6));
 	const { memory, input, output, learn, score } = compareFrames();
 	const at = input();
 	memory.grow(Math.max(0, Math.ceil((at + total * cells - memory.buffer.byteLength) / 65536)));
