@@ -688,6 +688,8 @@ function engines() {
 			transcribe: async (wav, decode, signal) => { await decode(); return whisper(cli, fallback, turbo, wav, signal, detect); } });
 		else missing.push("Local whisper-cli model not found. Set VIDEO_READ_WHISPER_MODEL to a local GGML model.");
 	}
+	const apple = choices.find(c => c.backend === "apple-speech");
+	if (apple && !(cli && turbo)) apple.note = "Assumed English: no local large-v3-turbo model to check the language";
 	return { choices, missing };
 }
 
