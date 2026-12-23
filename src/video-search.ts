@@ -619,9 +619,8 @@ function engines() {
 				let first: unknown, ready = false;
 				for (const python of candidates) {
 					try {
-						// Huge pages load the 1.6 GB of weights about 0.2 s faster.
 						const out = await run(python, ["-I", "-c", fasterWhisper, model], "faster-whisper", signal, 600_000,
-							{ env: { GLIBC_TUNABLES: "glibc.malloc.hugetlb=1", ...pythonEnv(python) }, threads: 8,
+							{ env: pythonEnv(python), threads: 8,
 								input: async () => { ready = true; await decode(); return wav + "\n"; } });
 						return sentences(JSON.parse(out.slice(out.indexOf("\n") + 1)));
 					} catch (err) {
