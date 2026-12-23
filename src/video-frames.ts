@@ -28,16 +28,19 @@ export interface FrameOptions {
 }
 
 export const videoWorkers = Math.min(10, Math.max(6, cpus().length - 2));
-// A 4K decoder can hold 400 MB, so few run at once in this process, however many reads there are.
-const largeDecoders = 4, large = (meta: VideoMeta) => meta.width * meta.height > 6e6;
-let running = 0;
-const waiting: (() => void)[] = [];
-async function oneOfFew<T>(work: () => Promise<T>) {
-	if (running < largeDecoders) running++;
-	else await new Promise<void>(go => waiting.push(go)); // Takes over the place of the one that ends.
+// A 4K decoder holds about 200 MB, or 400 MB at 10 bits. Bound them together, however many reads run at once.
+const large = (meta: VideoMeta) => meta.width * meta.height > 6e6 ? /10|12/.test(meta.pixels ?? "") ? 2 : 1 : 0;
+let room = 8;
+const waiting: { size: number; go: () => void }[] = [];
+async function inRoom<T>(size: number, work: () => Promise<T>) {
+	if (waiting.length || room < size) await new Promise<void>(go => waiting.push({ size, go }));
+	else room -= size;
 	try { return await work(); } finally {
-		const next = waiting.shift();
-		if (next) next(); else running--;
+		room += size;
+		while (waiting.length && room >= waiting[0].size) {
+			room -= waiting[0].size;
+			waiting.shift()!.go();
+		}
 	}
 }
 export const jpegEncoder = ["-c:v", "mjpeg", "-pix_fmt", "yuvj444p", "-q:v", "6"];
@@ -311,7 +314,7 @@ async function landingsFor(path: string, meta: VideoMeta, targets: number[], sig
 async function readTargets(path: string, meta: VideoMeta, targets: number[], end: number,
 	opts: Display & { maxBytes?: number; horizon?: number }, signal?: AbortSignal, { rgb, strict, every }: { rgb?: Size; strict?: boolean; every?: number } = {}) {
 	const { horizon = 60 } = opts;
-	const workers = large(meta) ? Math.min(opts.workers ?? largeDecoders, largeDecoders) : opts.workers ?? videoWorkers;
+	const workers = large(meta) ? Math.min(opts.workers ?? videoWorkers, 8 / large(meta)) : opts.workers ?? videoWorkers;
 	let maxBytes = opts.maxBytes ?? Infinity;
 	if (!targets.length) return [];
 	const landings = await landingsFor(path, meta, targets, signal), { seconds } = videoClock(meta);
@@ -333,7 +336,7 @@ async function readTargets(path: string, meta: VideoMeta, targets: number[], end
 	let failure: unknown;
 	await videoPool(runs.length, workers, signal, async (n, stop) => {
 		const i = order[n], run = runs[i].targets, landing = runs[i].landing, until = Math.min(runs[i+1]?.targets[0] ?? end, run.at(-1)! + horizon);
-		const work = runs[i].cost * meta.load, threads = Math.round(Math.min(16, Math.max(2, share), Math.max(runs.length > 1 ? 2 : 8, work / 0.05)));
+		const work = runs[i].cost * meta.load, threads = Math.round(Math.min(large(meta) === 2 ? 3 : 16, Math.max(2, share), Math.max(runs.length > 1 ? 2 : 8, work / 0.05)));
 		const decode = (targets: number[], until: number) => decodeWindow(path, meta, targets, until, opts, stop, { horizon, rgb, every, threads, landing: targets === run ? landing : undefined, lead: strict ? 2 : 0.25 });
 		// Around damage, seek to each target so that only the damaged ones are lost. Callers report the times they did get.
 		const damaged = (error: Error): Picture[] => {
@@ -505,7 +508,7 @@ async function decodeWindow(path: string, meta: VideoMeta, targets: number[], en
 				...(rgb ? ["-c:v", "rawvideo", "-pix_fmt", "rgb24"] : jpegEncoder),
 				...packetIndex, "-f", rgb ? "rawvideo" : "image2pipe", "pipe:1",
 			], signal, keys || rgb ? { maxBuffer: 64 * 1024 * 1024 } : {});
-			return large(meta) ? oneOfFew(run) : run();
+			return large(meta) ? inRoom(large(meta), run) : run();
 		};
 		// A cut-off recording ends in a partial packet. Drop it and retry, still failing on
 		// decoder errors: concealed damage and encrypted video look like real pictures.
