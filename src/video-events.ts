@@ -245,8 +245,8 @@ async function smallFrames(path: string, meta: VideoMeta, start: number, rate: n
 	// As much CPU as a sparse read takes. Every decoder holds a dozen pictures, so 4K gets fewer of them.
 	const pixels = meta.width * meta.height, workers = Math.max(2, Math.min(videoWorkers, Math.floor(5e7 / pixels)));
 	const threads = String(pixels > 9e6 ? 2 : Math.min(8, Math.floor(2 * videoWorkers / Math.min(parts, workers))));
-	// Pictures that no other refers to can go when many come between two samples.
-	const skip = meta.fps && meta.fps >= 4 * rate ? ["-skip_frame", "noref"] : [];
+	// Over a long range, drop pictures that no other refers to if several come between two samples.
+	const skip = span > 300 && meta.fps && meta.fps >= 4 * rate ? ["-skip_frame", "noref"] : [];
 	let failure: unknown;
 	const read = await videoPool(parts, workers, signal, async (part, stop) => {
 		const first = edges[part], count = edges[part + 1] - first, from = start + first / rate;
