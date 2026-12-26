@@ -105,7 +105,7 @@ export async function decodeAudio({ path, stream, offset, seconds }: Clip, signa
 	const taps = Math.min(32, samples - 2);
 	// FLAC seeks in the final block can return EOF, and WMA needs earlier
 	// packets to decode the beginning of the requested window.
-	const lead = /\.(?:flac|wma|asf)$/i.test(path) ? Math.min(offset, 1) : 0;
+	const lead = /\.(?:flac|wm[av]|asf)$/i.test(path) ? Math.min(offset, 1) : 0;
 	const shift = lead ? `asetpts=PTS-round(${ffmpegTime(lead)}/TB),` : "";
 	const filter = `[0:a:${stream}]${shift}atrim=start=0:end=${samples / rate},asplit[clock][raw];` +
 		`[raw]aresample=${rate}:filter_size=${taps}:async=1:min_comp=${tolerance}:min_hard_comp=${tolerance},` +
