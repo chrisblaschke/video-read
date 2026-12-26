@@ -30,16 +30,14 @@ Use Node.js **22.6+**, `ffmpeg` and `ffprobe` **6+**. Use trusted local MP4/MOV,
 
 ### Pi extension
 
-Replace `OWNER` with the repository owner shown in the GitHub URL.
-
 ```sh
-pi install git:github.com/OWNER/video-read
+pi install git:github.com/chrisblaschke/video-read
 ```
 
 Or try a checkout for one session:
 
 ```sh
-git clone https://github.com/OWNER/video-read
+git clone https://github.com/chrisblaschke/video-read
 cd video-read
 pi -e ./src/index.ts
 ```
