@@ -42,6 +42,13 @@ test("a window inside a held picture says when that picture appeared", async t =
 	assert.doesNotMatch(await receipt(10, 11), /appeared at/);
 });
 
+test("a subsecond hold at the start is identified even if a later frame is attached", async t => {
+	const file = clip(t, "pause.mp4", ["-f", "lavfi", "-i", "testsrc=s=64x64:r=25:d=4",
+		"-vf", "select='not(between(n,26,39))'", "-fps_mode", "vfr", "-c:v", "libx264"]);
+	const { receipt } = await videoReader()(file, "id", { file, start: 1.3, end: 1.8, mode: "frames" });
+	assert.match(receipt, /"framePTS":\[1.6\].*on screen at 1.3 s appeared at 1 s/);
+});
+
 test("held pictures are found behind B-frames, and never before the start of the recording", async t => {
 	// Slides at 0, 60, … 300 s with forced B-frames: 240 s is stored before 60, 120 and 180 s.
 	const file = clip(t, "bframes.mp4", ["-f", "lavfi", "-i", "testsrc=s=64x64:r=1/60:d=360", "-fps_mode", "passthrough",

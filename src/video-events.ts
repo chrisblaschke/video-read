@@ -26,6 +26,9 @@ export async function packetScan(path: string, meta: VideoMeta, opts: Range, sig
 	const timeline = Array.from({ length: Math.ceil(end - start) }, (_, i) =>
 		({ start: start + i, end: Math.min(end, start + i + 1), bytes: 0, packets: 0, largest: 0 }));
 	const keys: number[] = [];
+	// Keyframes dwarf flashes on quiet screens. Keep each second's largest *other*
+	// packet and its exact timestamp: even a single picture can fall between samples.
+	const peaks = timeline.map(() => ({ size: 0, time: 0 }));
 	const edges = [...timeline.map(s => clock.boundary(s.start)), clock.boundary(end)];
 	for (let n = 0; n < stamps.length; n++) {
 		const pts = stamps[n], size = sizes[n];
@@ -38,9 +41,13 @@ export async function packetScan(path: string, meta: VideoMeta, opts: Range, sig
 		bin.bytes += size;
 		bin.largest = Math.max(bin.largest, size);
 		if (starts[n]) keys.push(clock.seconds(pts));
+		else if (size > peaks[i].size) {
+			peaks[i].size = size;
+			peaks[i].time = clock.seconds(pts);
+		}
 		bin.packets++;
 	}
-	return { timeline, keys: keys.sort((a,b) => a - b) };
+	return { timeline, peaks, keys: keys.sort((a,b) => a - b) };
 }
 
 type Packets = { pts: ArrayLike<number>; size: ArrayLike<number>; key: ArrayLike<number> };
@@ -175,7 +182,11 @@ export async function analyzePacketStats(path: string, meta: VideoMeta,
 	const { limit = 32, minSpacing = 15 } = opts;
 	if (!Number.isInteger(limit) || limit < 1 || limit > 128 || !Number.isFinite(minSpacing) || minSpacing < 0)
 		throw new VideoError("Invalid packet window count or spacing");
-	const timeline = await packetBins(path, meta, opts, signal);
+	const { timeline, peaks } = await packetScan(path, meta, opts, signal);
+	// Only send unusual spikes, not routine movement or encoder cadence.
+	const ranked = peaks.filter(p => p.size).sort((a,b) => b.size - a.size);
+	const spikes = ranked.length < 10 ? [] : ranked.slice(0, 3)
+		.filter(p => p.size > 3 * ranked[Math.floor(ranked.length / 10)].size).map(p => p.time);
 	// Missing packets and the fractional last second are not bitrate troughs.
 	const full = timeline.filter(s => s.packets && s.end - s.start >= 1 - 1e-9);
 	type Bin = (typeof full)[number];
@@ -185,7 +196,7 @@ export async function analyzePacketStats(path: string, meta: VideoMeta,
 	// Periodic keyframes outrank a brief change in a still scene. Rank the last
 	// two peaks without each second's largest packet.
 	const highMotionWindows = extremes(s => s.largest - s.bytes, limit, extremes(s => -s.bytes, Math.max(1, limit - 2)));
-	return { timeline, lowMotionWindows, highMotionWindows };
+	return { timeline, lowMotionWindows, highMotionWindows, spikes };
 }
 
 // Moments when part of the picture changes and then changes back: a pop-up, a warning
@@ -196,7 +207,9 @@ const grid = { width: 128, height: 72 }, cells = grid.width * grid.height * 3 / 
 export async function briefChanges(path: string, meta: VideoMeta, opts: Range & { limit?: number }, signal?: AbortSignal) {
 	const { start, end } = interval(meta, opts, signal), span = end - start;
 	if (span > maxChangeSpan) throw new VideoError("Choose a picture change window up to one hour");
-	const rate = Math.min(5, 9000 / span), total = Math.max(1, Math.ceil(span * rate - 1e-6));
+	// Spend the existing sample budget more densely on short clips (clicks, flashes).
+	const rate = span <= 60 ? Math.min(30, Math.max(5, Math.ceil(meta.fps ?? 5))) : Math.min(5, 9000 / span);
+	const total = Math.max(1, Math.ceil(span * rate - 1e-6));
 	const { memory, input, output, learn, score } = compareFrames();
 	const at = input();
 	memory.grow(Math.max(0, Math.ceil((at + total * cells - memory.buffer.byteLength) / 65536)));
@@ -228,7 +241,7 @@ export async function briefChanges(path: string, meta: VideoMeta, opts: Range & 
 		for (let i = 0; i < pts.length; i++) if (pts[i] < next && pts[i] > last) last = pts[i];
 		return last > -Infinity ? Math.max(start, clock.seconds(last)) : time;
 	});
-	return { scannedTo: Math.min(end, start + count / rate), changes, shown };
+	return { scannedTo: Math.min(end, start + count / rate), rate, changes, shown };
 }
 
 // Decode the range in parallel parts, each on the same clock as one long pass.

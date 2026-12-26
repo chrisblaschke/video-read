@@ -600,19 +600,20 @@ test("videoReader routes dense to audio events and scene cuts to storyboard tile
   assert.ok(board.blocks?.[0].sheet);
 });
 
-test("events give bounded packet and acoustic leads, not media or invented coverage", async t => {
-  const { file, run, media } = fixture(t);
+test("events attach pictures for visual leads but not audio-only analysis", async t => {
+  const { file, run, media, inject } = fixture(t);
   const all = (await run({ file, mode: "events" })).content[0].text;
   assert.match(all, /"duration":4/);
   assert.match(all, /title-card troughs .*high motion peaks/);
   assert.match(all, /Acoustic onsets .*silence .*\[\[1,2\]\]/);
   assert.doesNotMatch(all, /timeline|envelope/);
+  assert.equal(!!media()?.some((p: any) => p.type === "input_image"), all.includes("Pictures at"));
   const packet = (await run({ file, eventKind: "packet", start: 1, end: 3 })).content[0].text;
   assert.match(packet, /Event leads \[1,3\)/);
   assert.doesNotMatch(packet, /Acoustic|audioStreams/);
-  const audio = (await run({ file, mode: "events", eventKind: "audio" })).content[0].text;
-  assert.doesNotMatch(audio, /Packet/);
-  assert.equal(media(), undefined);
+  const audio = (await run({ file, mode: "events", eventKind: "audio" }, "video_read", "sound")).content[0].text;
+  assert.doesNotMatch(audio, /Packet|Pictures at/);
+  assert.equal(inject("sound"), undefined);
 });
 
 test("search returns ranked local OCR and ASR leads with verification guidance", async t => {

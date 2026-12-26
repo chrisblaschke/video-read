@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { videoReader } from "../src/video-read.ts";
 import { probeVideo } from "../src/video-frames.ts";
 import { analyzeAudioEvents, analyzePacketStats, briefChanges, packetScan } from "../src/video-events.ts";
 
@@ -102,6 +103,18 @@ test("a window finds the same onsets as the whole file, up to both edges", async
     const { events } = await analyzeAudioEvents(path, meta, { start, end });
     assert.deepEqual(events.map(e => e.time), whole.filter(t => t >= start && t < end));
     assert.ok(events.some(e => e.time < start + 0.015));
+  }
+});
+
+test("events show a one-frame flash between 5 Hz samples on both short and long reads", async t => {
+  const { path } = await clip(t, ["-f", "lavfi", "-i",
+    "color=black:s=320x180:r=25:d=64,drawbox=x=40:y=40:w=100:h=50:c=red:t=fill:enable='eq(n,125)'",
+    "-c:v", "libx264", "-g", "250", "-sc_threshold", "0"]);
+  const read = videoReader();
+  for (const end of [10, 64]) {
+    const result = await read(path, "id", { file: path, mode: "events", end });
+    assert.match(result.receipt, end === 10 ? /sampled at ~25 fps/ : /large non-keyframes/);
+    assert.ok(result.blocks?.some(b => b.frames.some(f => f.timestamp === 5)), result.receipt);
   }
 });
 
