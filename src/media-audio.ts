@@ -33,12 +33,15 @@ function finalGranule(ogg: Buffer) {
 	throw new VideoError("Incomplete Ogg audio output");
 }
 
-// Only for over-budget calls. Reuse the already aligned, tag-free mono FLAC;
-// never seek or resample the source a second time. libopus is optional.
-export async function compressAudio(audio: { ogg: string; duration: number }, kbps: 48 | 96, signal: AbortSignal) {
+// Reuse the already aligned, tag-free mono FLAC; never seek or resample
+// the source a second time. An optional slice is in exact 16 kHz samples.
+export async function compressAudio(audio: { ogg: string; duration: number }, kbps: 48 | 96 | "flac", signal: AbortSignal, slice?: Span) {
 	throwIfAborted(signal);
+	const samples = slice ? slice[1] - slice[0] : Math.round(audio.duration * rate);
 	const args = ["-nostdin", "-loglevel", "error", "-xerror", "-f", "ogg", "-i", "pipe:0",
-		"-c:a", "libopus", "-b:a", `${kbps}k`, "-vbr", "off", "-f", "ogg", "pipe:1"];
+		...(slice ? ["-af", `atrim=start_sample=${slice[0]}:end_sample=${slice[1]},asetpts=PTS-STARTPTS`] : []),
+		...(kbps === "flac" ? ["-c:a", "flac", "-frame_size", "1024", "-compression_level", "3"] :
+			["-c:a", "libopus", "-b:a", `${kbps}k`, "-vbr", "off"]), "-f", "ogg", "pipe:1"];
 	const data = await new Promise<Buffer | undefined>((resolve, reject) => {
 		const child = execFile(process.env.FFMPEG || "ffmpeg", args, { signal, timeout: 30_000, killSignal: "SIGKILL",
 			encoding: "buffer", maxBuffer: audio.ogg.length }, (err, data) => {
@@ -49,11 +52,12 @@ export async function compressAudio(audio: { ogg: string; duration: number }, kb
 		child.stdin?.on("error", () => {}).end(audio.ogg, "base64");
 	});
 	if (!data) return;
+	if (kbps === "flac") return finalGranule(data) === samples ? data.toString("base64") : undefined;
 	// OpusHead is alone on page one. Its pre-skip and the EOS granule are
 	// both in 48 kHz units, even for a 16 kHz encoder input.
 	const head = 27 + data[26];
 	if (data.length < head + 19 || data.toString("ascii", head, head + 8) !== "OpusHead" ||
-		finalGranule(data) - data.readUInt16LE(head + 10) !== Math.round(audio.duration * 48000))
+		finalGranule(data) - data.readUInt16LE(head + 10) !== samples * 3)
 		throw new VideoError("Cannot align compressed audio. Request a shorter interval.");
 	return data.toString("base64");
 }
@@ -87,7 +91,8 @@ function slips(stats: string) {
 	return false;
 }
 
-export async function decodeAudio({ path, stream, offset, seconds }: Clip, signal?: AbortSignal, tolerance = jitter):
+type Command = (args: string[]) => { bin: string; args: string[]; timeout: number };
+export async function decodeAudio({ path, stream, offset, seconds }: Clip, signal?: AbortSignal, command?: Command, tolerance = jitter):
 	Promise<{ ogg: string; delay: number; duration: number; spans: Span[] }> {
 	throwIfAborted(signal);
 	if (!Number.isInteger(stream) || stream < 0 || stream > 0x7fffffff) throw new VideoError("Invalid audio stream index");
@@ -98,28 +103,33 @@ export async function decodeAudio({ path, stream, offset, seconds }: Clip, signa
 	// discontinuities: setting first_pts=0 would invent a leading silence.
 	// A one-millisecond clip is shorter than the default 32-tap resampler.
 	const taps = Math.min(32, samples - 2);
-	const filter = `[0:a:${stream}]atrim=start=0:end=${samples / rate},asplit[clock][raw];` +
+	// FLAC seeks in the final block can return EOF, and WMA needs earlier
+	// packets to decode the beginning of the requested window.
+	const lead = /\.(?:flac|wma|asf)$/i.test(path) ? Math.min(offset, 1) : 0;
+	const shift = lead ? `asetpts=PTS-round(${ffmpegTime(lead)}/TB),` : "";
+	const filter = `[0:a:${stream}]${shift}atrim=start=0:end=${samples / rate},asplit[clock][raw];` +
 		`[raw]aresample=${rate}:filter_size=${taps}:async=1:min_comp=${tolerance}:min_hard_comp=${tolerance},` +
 		`atrim=end_pts=${samples},asetpts=PTS-STARTPTS[a]`;
 	const args = ["-nostdin", "-loglevel", "error", "-protocol_whitelist", "file", "-format_whitelist", formats,
-		"-ss", ffmpegTime(offset), "-t", ffmpegTime(seconds), "-i", path, "-filter_complex", filter,
+		"-ss", ffmpegTime(offset - lead), "-t", ffmpegTime(seconds + lead), "-i", path, "-filter_complex", filter,
 		"-map", "[clock]", "-stats_enc_pre", "pipe:2", "-stats_enc_pre_fmt", "src {pts} {samp} {tb}", "-c:a", "pcm_s16le", "-f", "null", "-",
 		// A fractional seek can leave fewer than 16 samples in the first frame.
 		"-map", "[a]", "-map_metadata", "-1", "-map_metadata:s:a", "-1", "-map_chapters", "-1", "-ac", "1", "-ar", String(rate), "-sample_fmt", "s16", "-c:a", "flac", "-frame_size", "1024",
 		"-compression_level", "3", "-f", "ogg", "pipe:1"];
 	const { data, stats } = await new Promise<{ data: Buffer; stats: string }>((resolve, reject) => {
-		execFile(process.env.FFMPEG || "ffmpeg", args, { signal, timeout: 30_000, killSignal: "SIGKILL", encoding: "buffer",
+		const run = command?.(args) ?? { bin: process.env.FFMPEG || "ffmpeg", args, timeout: 30_000 };
+		execFile(run.bin, run.args, { signal, timeout: run.timeout, killSignal: "SIGKILL", encoding: "buffer",
 			maxBuffer: Math.ceil(seconds * 36000) + 65536 }, (err, data, stderr) => {
 			if (signal?.aborted) return reject(cancelled());
 			const stats = stderr.toString();
 			if (!err) return resolve({ data, stats });
-			if (err.code === "ENOENT") return reject(new VideoError("Install ffmpeg to decode audio"));
+			if (err.code === "ENOENT") return reject(new VideoError(command ? "Audio transport not found" : "Install ffmpeg to decode audio"));
 			if (err.killed) return reject(new VideoError("Audio decode timed out. Request a shorter interval."));
 			if (/matches no streams/.test(stats)) return reject(new NoAudioError(`Cannot decode audio stream ${stream}: no such track`));
 			reject(new VideoError(`Cannot decode audio stream ${stream} (${err.code ?? err.signal ?? "unknown"})`));
 		});
 	});
-	if (tolerance === jitter && slips(stats)) return decodeAudio({ path, stream, offset, seconds }, signal, slip);
+	if (tolerance === jitter && slips(stats)) return decodeAudio({ path, stream, offset, seconds }, signal, command, slip);
 	const runs = coverage(stats, tolerance);
 	// With no frames FFmpeg writes only stream headers, without an EOS page.
 	const count = runs.length ? finalGranule(data) : 0; // FLAC granules count decoded samples.

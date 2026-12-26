@@ -700,7 +700,7 @@ function intelligible(text: string) {
 }
 
 // With word times, trim a cached segment instead of transcribing the slice again.
-function clip(s: Segment, start: number, stop: number): Segment {
+export function clipSpeech(s: Segment, start: number, stop: number): Segment {
 	if (!s.words || (s.start >= start && s.end <= stop)) return s;
 	const inside = s.words.filter(([t]) => t >= start && t < stop);
 	const next = s.words.find(([t]) => t >= stop);
@@ -748,7 +748,7 @@ export const searchVideoSpeech = inTurn(async (opts: Search & { stream?: number 
 		const rows = cached(full, validSegment);
 		if (!rows) continue;
 		const stop = end ?? Infinity;
-		const selected = rows.filter(s => s.start < stop && s.end > start).map(s => clip(s, start, stop)).filter(s => s.text);
+		const selected = rows.filter(s => s.start < stop && s.end > start).map(s => clipSpeech(s, start, stop)).filter(s => s.text);
 		const whole = (s: Segment) => s.start >= start && s.end <= stop;
 		if (selected.every(whole)) return result(engine, selected, true);
 		// No word offsets: transcribe the slice. If that fails, keep the true

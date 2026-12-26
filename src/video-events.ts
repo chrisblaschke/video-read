@@ -416,7 +416,7 @@ function rejectEchoes(events: Onset[]) {
 }
 
 export async function analyzeAudioEvents(path: string, meta: VideoMeta,
-	opts: Range & { stream?: number; dense?: boolean } = {}, signal?: AbortSignal) {
+	opts: Range & { stream?: number; dense?: boolean; silenceDb?: number } = {}, signal?: AbortSignal) {
 	if (signal?.aborted) throw cancelled();
 	const { stream = 0, dense = false } = opts;
 	const events: Onset[] = [], silence: Span[] = [];
@@ -424,7 +424,7 @@ export async function analyzeAudioEvents(path: string, meta: VideoMeta,
 	const { start, end } = interval(meta, opts, signal);
 	if (end - start > 7200 || !Number.isInteger(stream) || stream < 0 || stream >= meta.audioStreams)
 		throw new VideoError("Choose a valid audio stream and window up to two hours");
-	const threshold = 10 ** (-45 / 20), minSilence = 0.3, chunk = 120;
+	const threshold = 10 ** ((opts.silenceDb ?? -45) / 20), minSilence = 0.3, chunk = 120;
 	let quiet: number | undefined;
 	function finishSilence(until: number) {
 		if (quiet !== undefined && until - quiet >= minSilence - 1e-9) silence.push({ start: quiet, end: until });

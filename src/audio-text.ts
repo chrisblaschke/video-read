@@ -4,8 +4,10 @@ import { analyzeAudioEvents } from "./video-events.ts";
 import { probeVideo } from "./video-frames.ts";
 import type { VideoMeta } from "./video-frames.ts";
 import type { VideoBlock } from "./video-read.ts";
-import { searchVideoSpeech } from "./video-search.ts";
+import { clipSpeech, searchVideoSpeech } from "./video-search.ts";
 
+// -45 dBFS is useful for finding pauses but can erase a quiet speaker entirely.
+const silenceDb = -65;
 const seconds = (n: number) => Number(n.toFixed(3));
 
 // A cut through a sentence blurs Whisper's times. One pass over the whole track avoids that, is
@@ -47,7 +49,7 @@ export async function audioText(path: string, stream: number, blocks: VideoBlock
 	const sounds = await Promise.all(windows.map(async ({ start, end }) => {
 		let speechPossible = true;
 		const onsets = await estimate(async () => {
-			const { events, silence } = await analyzeAudioEvents(path, meta, { start, end, stream }, signal);
+			const { events, silence } = await analyzeAudioEvents(path, meta, { start, end, stream, silenceDb }, signal);
 			let from = start;
 			speechPossible = [...silence, { start: end, end }].some(quiet => {
 				const heard = quiet.start - from;
@@ -55,7 +57,7 @@ export async function audioText(path: string, stream: number, blocks: VideoBlock
 				return heard >= 0.2;
 			});
 			const times = events.sort((a,b) => b.score - a.score).slice(0, 32).map(e => e.time).sort((a,b) => a - b);
-			return `(${times.length}/${events.length}) ${JSON.stringify(times)}; silence ${JSON.stringify(silence.slice(0, 24).map(s => [s.start, s.end]))}`;
+			return `(${times.length}/${events.length}) ${JSON.stringify(times)}; quiet (≤${silenceDb} dBFS) ${JSON.stringify(silence.slice(0, 24).map(s => [s.start, s.end]))}`;
 		});
 		return { onsets, speechPossible };
 	})).catch(error => { first.cancel(); throw error; });
@@ -64,7 +66,7 @@ export async function audioText(path: string, stream: number, blocks: VideoBlock
 	// One at a time: every transcription loads its own model.
 	for (const [i, { label, start, end }] of windows.entries()) {
 		const { onsets, speechPossible } = sounds[i];
-		const speech = !speechPossible ? "skipped: no sound above -45 dBFS lasts 0.2 s" : await estimate(async () => {
+		const speech = !speechPossible ? `skipped: no sustained sound detected above ${silenceDb} dBFS` : await estimate(async () => {
 			const own = () => transcribe(path, stream, { start, end }, signal).transcript;
 			let got = await (shared || i === 0 ? first.transcript.catch(error => {
 				if (!shared || signal?.aborted || !(error instanceof VideoError)) throw error;
@@ -74,7 +76,8 @@ export async function audioText(path: string, stream: number, blocks: VideoBlock
 			const { segments = [], backend, note, unavailable } = got!;
 			if (unavailable) return `unavailable (${unavailable})`;
 			const spoken = segments.filter(s => s.start < end && s.end > start)
-				.map(s => `[${seconds(s.start)},${seconds(s.end)}) ${JSON.stringify(s.text)}`);
+				.map(s => clipSpeech(s, start, end)).filter(s => s.text)
+				.map(s => `[${seconds(s.start)},${seconds(s.end)}) ${s.start < start || s.end > end ? "(includes adjacent words) " : ""}${JSON.stringify(s.text)}`);
 			return `(${backend}${segments.length && note ? "; " + note : ""}) ${spoken.join(" ") || "no words recognized"}`;
 		});
 		lines.push(`${label ?? `[${seconds(start)},${seconds(end)}):`} transcript ${speech}`, `sound onsets ${onsets}`);
