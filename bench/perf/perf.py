@@ -41,6 +41,47 @@ def psnr(a, b):
     return float("inf") if mse == 0 else 10 * np.log10(255**2 / mse)
 
 
+def crc_entry(byte):
+    # Ogg uses the non-reflected CRC-32 with zero initial and final values (RFC 3533).
+    value = byte << 24
+    for _ in range(8):
+        value = ((value << 1) ^ (0x04C11DB7 if value & 0x80000000 else 0)) & 0xFFFFFFFF
+    return value
+
+
+OGG_CRC = tuple(map(crc_entry, range(256)))
+
+
+def ogg_pages(path):
+    """Ignore only a valid single stream's random serial and the checksum that covers it."""
+    data = bytearray(path.read_bytes())
+    serial = data[14:18]
+    pos = 0
+    while pos < len(data):
+        if pos + 27 > len(data) or data[pos:pos + 5] != b"OggS\0" or data[pos + 14:pos + 18] != serial:
+            return None
+        header = pos + 27 + data[pos + 26]
+        end = header + sum(data[pos + 27:header])
+        flags = data[pos + 5]
+        if end > len(data) or bool(flags & 2) != (pos == 0) or bool(flags & 4) != (end == len(data)):
+            return None
+        stored = int.from_bytes(data[pos + 22:pos + 26], "little")
+        data[pos + 22:pos + 26] = bytes(4)
+        crc = 0
+        for byte in data[pos:end]:
+            crc = ((crc << 8) & 0xFFFFFFFF) ^ OGG_CRC[(crc >> 24) ^ byte]
+        if crc != stored:
+            return None
+        data[pos + 14:pos + 18] = bytes(4)
+        pos = end
+    if not data:
+        return None
+    # Also reject broken audio payloads. This runs outside the timed pass.
+    check = subprocess.run(["ffmpeg", "-nostdin", "-v", "warning", "-xerror", "-i", path,
+                            "-map", "0:a:0", "-f", "null", "-"], capture_output=True)
+    return data if not check.returncode and not check.stderr else None
+
+
 def compare(old, new, dirs):
     """One verdict per call, with the details behind anything but `same`."""
     # The budget line says how much is left, which media sizes and limits decide.
@@ -53,12 +94,24 @@ def compare(old, new, dirs):
     if files[0].keys() != files[1].keys():
         return "TEXT", f"  different media: {sorted(files[0].keys() ^ files[1].keys())[:8]}"
     levels, notes = [], []
+    # Spans, timestamps, item order and encoded lengths must still agree.
+    def metadata(call):
+        return [{k: v for k, v in m.items() if k != "sha" or "audio" not in m} for m in call["media"]]
+
+    matched_audio = False
     for name, a in files[0].items():
         b = files[1][name]
         if a.read_bytes() == b.read_bytes():
             continue
+        if name.endswith(".ogg") and (pages := ogg_pages(a)) and pages == ogg_pages(b):
+            matched_audio = True
+            continue
         level = psnr(a, b) if name.endswith("jpg") else f"sound differs, {a.stat().st_size} -> {b.stat().st_size} bytes"
         (levels if isinstance(level, float) else notes).append(level)
+    if not levels and not notes:
+        if matched_audio and metadata(old) == metadata(new):
+            return "same", ""
+        notes.append("media metadata differs")
     return "media", f"  {len(levels)} pictures differ" + (f", lowest PSNR {min(levels):.1f} dB" if levels else "") + "".join(f"\n  {n}" for n in notes)
 
 
