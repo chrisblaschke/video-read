@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { readKeyframes, probeVideo, readFrames, readSparseJpegs, readThumbnails, runVideoTool, videoPool, videoWorkers } from "../src/video-frames.ts";
+import { readKeyframes, probeVideo, readFrames, readSparseJpegs, readThumbnails, runVideoTool, videoClock, videoPool, videoWorkers } from "../src/video-frames.ts";
 
 function fixture(t: TestContext, name = "private clip.mkv") {
   const dir = mkdtempSync(join(tmpdir(), "pi-frames-"));
@@ -116,14 +116,34 @@ test("sharing a decode between targets changes neither frames nor times", async 
   })) {
     const path = fixture(t, name);
     ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=160x96:r=25:d=20", ...args, path]);
-    const alone: Awaited<ReturnType<typeof readThumbnails>> = [], meta = await probeVideo(path);
+    // Supply early hints on the first probe; later probes of the same file reuse its metadata.
+    const seeks = name === "gaps.mp4" ? targets : [];
+    const hinted = await probeVideo(path, undefined, seeks);
+    const alone: Awaited<ReturnType<typeof readThumbnails>> = [], meta = { ...hinted, landings: [], exact: undefined };
     for (const [i, time] of targets.entries()) alone.push(...await readThumbnails(path, meta, [time], targets[i+1] ?? 20, size));
     // As if decoding were slow, so that every keyframe lookup is worth its process.
-    const seeks = name === "gaps.mp4" ? targets : [];
-    const shared = await readThumbnails(path, { ...await probeVideo(path, undefined, seeks), load: 1000 }, targets, 20, size);
+    const shared = await readThumbnails(path, { ...hinted, load: 1000 }, targets, 20, size);
     assert.deepEqual(shared.map(f => f.timestamp), alone.map(f => f.timestamp), name);
     shared.forEach((f, i) => assert.ok(f.data.equals(alone[i].data), `${name} ${f.timestamp}`));
   }
+});
+
+test("one-frame seeks use an exact MP4 keyframe only when its decoded time agrees", async t => {
+  const frame = { ...window, start: 2, end: 2.5, fps: 2 };
+  const path = fixture(t, "keys.mp4");
+  ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=96x64:r=8:d=5", "-c:v", "mpeg4", "-g", "8", path]);
+  const meta = await probeVideo(path, undefined, [1.998]);
+  const key = videoClock(meta).boundary(frame.start);
+  assert.equal(meta.exact?.key, key);
+  assert.ok(meta.landings.every(l => l.key !== key));
+  const reference = await readFrames(path, { ...meta, landings: [], exact: undefined }, frame);
+  assert.deepEqual(reference.map(f => f.timestamp), [2]);
+  assert.deepEqual(await readFrames(path, { ...meta, load: 1000 }, frame), reference);
+  // This bad hint seeks beyond the target. Retry with the usual guarded landing.
+  assert.deepEqual(await readFrames(path, { ...meta, load: 1000, exact: { seek: 4, key } }, frame), reference);
+  const mkv = fixture(t, "keys.mkv");
+  ffmpeg(["-i", path, "-c", "copy", mkv]);
+  assert.equal((await probeVideo(mkv, undefined, [1.998])).exact, undefined);
 });
 
 for (const vfr of [false, true]) {

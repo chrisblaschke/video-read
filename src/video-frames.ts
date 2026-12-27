@@ -16,6 +16,7 @@ export interface VideoMeta {
 	constantRate: boolean;
 	load: number; // Roughly how many CPU seconds it takes to decode one second. For choosing what's fastest, never what's right.
 	landings: Landing[];
+	exact?: Landing; // Single-frame candidate, not a trusted landing for other targets.
 	preroll: number; // Seconds to seek ahead of a target. Nonzero without a keyframe index; grows with the GOP.
 }
 
@@ -148,7 +149,9 @@ export async function probeVideo(path: string, signal?: AbortSignal, seeks: numb
 const probed = new Map<string, VideoMeta>(); // A later request often reads the same file.
 
 async function probe(path: string, signal: AbortSignal | undefined, seeks: number[]) {
-	const early = seeks.length ? findLandings(path, "v:0", 0, seeks, signal).catch(() => []) : [];
+	// For a single frame, probe the requested time alongside the usual 2 ms hedge.
+	const exact = seeks.length === 1 && seeks[0] > 0 ? seeks[0] + 0.002 : undefined;
+	const early = seeks.length ? findLandings(path, "v:0", 0, exact ? [...seeks, exact] : seeks, signal).catch(() => []) : [];
 	const { stdout } = await runVideoTool("ffprobe", [...videoInput, "-show_entries", [
 		"format=format_name,start_time,duration,bit_rate", "stream=index,codec_type,codec_name,pix_fmt,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,field_order,time_base,start_time,start_pts,color_space,color_transfer",
 		"stream_disposition=attached_pic,timed_thumbnails,still_image", "stream_side_data=rotation",
@@ -193,7 +196,15 @@ async function probe(path: string, signal: AbortSignal | undefined, seeks: numbe
 		load: (video.codec_name === "hevc" ? 1.6 : 1) * 1.4e-9 * width * height * (fps > 0 && fps < 1000 ? fps : 30) + 7e-9 * (Number(format.bit_rate) || 0),
 	};
 	// The guess was that the clock starts at zero and the first video stream is the right one.
-	if (origin === 0) addLandings(meta, (await early).filter(l => l.index === video.index));
+	if (origin === 0) {
+		const found = (await early).filter(l => l.index === video.index);
+		if (exact && found.at(-1)?.seek === exact) {
+			// Keep this hint separate: on Matroska, ffmpeg and ffprobe can disagree about the landing.
+			const candidate = found.pop();
+			if (format.format_name.startsWith("mov")) meta.exact = candidate;
+		}
+		addLandings(meta, found);
+	}
 	return meta;
 }
 
@@ -332,7 +343,7 @@ async function readTargets(path: string, meta: VideoMeta, targets: number[], end
 	const workers = large(meta) ? Math.min(opts.workers ?? videoWorkers, 8 / large(meta)) : opts.workers ?? videoWorkers;
 	let maxBytes = opts.maxBytes ?? Infinity;
 	if (!targets.length) return [];
-	const landings = await landingsFor(path, meta, targets, signal), { seconds } = videoClock(meta);
+	const landings = await landingsFor(path, meta, targets, signal), { boundary, seconds } = videoClock(meta);
 	// Decode each group of pictures once, up to its last target.
 	const runs: { targets: number[]; landing?: Landing; cost: number }[] = [];
 	for (const [i, t] of targets.entries()) {
@@ -352,7 +363,20 @@ async function readTargets(path: string, meta: VideoMeta, targets: number[], end
 	await videoPool(runs.length, workers, signal, async (n, stop) => {
 		const i = order[n], run = runs[i].targets, landing = runs[i].landing, until = Math.min(runs[i+1]?.targets[0] ?? end, run.at(-1)! + horizon);
 		const work = runs[i].cost * meta.load, threads = Math.round(Math.min(large(meta) === 2 ? 3 : 16, Math.max(2, share), Math.max(runs.length > 1 ? 2 : 8, work / 0.05)));
-		const decode = (targets: number[], until: number) => decodeWindow(path, meta, targets, until, opts, stop, { horizon, rgb, every, threads, landing: targets === run ? landing : undefined, lead: strict ? 2 : 0.25 });
+		const decode = async (part: number[], end: number) => {
+			// Seeking just before a keyframe can cost an entire GOP. Require its decoded PTS,
+			// not just a packet flag; on a bad index fall back to the original seek.
+			const exact = meta.exact;
+			if (strict && targets.length === 1 && !meta.preroll && !meta.interlaced && work >= 0.4 &&
+				exact && exact.key === boundary(part[0])) {
+				const frames = await decodeWindow(path, meta, part, end, opts, stop, { landing: exact, threads }).catch(error => {
+					if (stop.aborted) throw error;
+					return [];
+				});
+				if (frames[0]?.timestamp === seconds(exact.key)) return frames;
+			}
+			return decodeWindow(path, meta, part, end, opts, stop, { horizon, rgb, every, threads, landing: part === run ? landing : undefined, lead: strict ? 2 : 0.25 });
+		};
 		// Around damage, seek to each target so that only the damaged ones are lost. Callers report the times they did get.
 		const damaged = (error: Error): Picture[] => {
 			if (strict || stop.aborted || error.message !== decodeFailure) throw error;
