@@ -28,6 +28,14 @@ Use Node.js **22.6+**, `ffmpeg` and `ffprobe` **6+**. Use trusted local MP4/MOV,
 | Linux | `sudo apt install ffmpeg tesseract-ocr` on recent Debian/Ubuntu | Tesseract for text, or RapidOCR on an NVIDIA GPU. Use `faster-whisper` for speech, with CUDA and cuDNN 9 for anything over 15 minutes, or `whisper-cli` with a local model. See [Linux GPU setup](#linux-gpu-setup). |
 | Windows | Install an FFmpeg build with `ffprobe.exe` and put its `bin` directory on `PATH`. | Put `tesseract.exe` and `whisper-cli.exe` on `PATH` for search. Windows is not in the CI matrix. |
 
+For the library example and tests, use a Node build with TypeScript support (CI uses upstream Node 24). Some distributions disable it even on recent Node versions. From a checkout, check that the library loads:
+
+```sh
+node --experimental-strip-types -e 'import("./src/video-read.ts").then(() => console.log("ready"))'
+```
+
+If this reports `ERR_NO_TYPESCRIPT`, switch to a TypeScript-enabled Node build. No `npm install` is required.
+
 ### Pi extension
 
 ```sh
